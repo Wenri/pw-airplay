@@ -3,30 +3,39 @@ self:
 
 let
   cfg = config.services.pw-airplay;
-  owntone-airplay = self.packages.${pkgs.stdenv.hostPlatform.system}.owntone-airplay;
+  defaultAirplayCli =
+    if pkgs ? airplay-cli && lib.versionAtLeast (pkgs.airplay-cli.version or "0") "0.5.20"
+    then pkgs.airplay-cli
+    else self.packages.${pkgs.stdenv.hostPlatform.system}.airplay-cli;
 in {
   options.services.pw-airplay = {
     enable = lib.mkEnableOption ''
-      airptpd, the PTP clock AirPlay 2 speakers synchronise to for
-      multi-room sync. System-wide half of pw-airplay; the per-user
-      daemon, engine and configuration are in the Home Manager module
+      shared PTPv2 clock daemon (cliairplay --ptp-daemon) that AirPlay 2
+      speakers synchronise to for multi-room and stereo-pair sync
     '';
+
+    airplayCliPackage = lib.mkOption {
+      type = lib.types.package;
+      default = defaultAirplayCli;
+      description = "airplay-cli package providing cliairplay (>= 0.5.20 with --ptp-daemon).";
+    };
 
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Open UDP ports 319 and 320 (PTP) so speakers can reach airptpd.";
+      description = "Open UDP ports 319 and 320 (PTPv2) so speakers can reach the PTP clock.";
     };
   };
 
   config = lib.mkIf cfg.enable {
     systemd.services.airptpd = {
-      description = "PTP clock for AirPlay 2 senders (airptpd)";
+      description = "Shared PTPv2 clock for AirPlay 2 senders (cliairplay --ptp-daemon)";
       wants = [ "network-online.target" ];
       after = [ "network.target" "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
-        ExecStart = "${owntone-airplay}/sbin/airptpd -f";
+        ExecStartPre = "+${pkgs.coreutils}/bin/rm -f /dev/shm/cliairplay-ptp";
+        ExecStart = "${lib.getExe cfg.airplayCliPackage} --ptp-daemon";
         DynamicUser = true;
         AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
         CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];

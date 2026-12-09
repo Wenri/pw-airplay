@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* pw-airplay - paced PCM feed into the OwnTone pipe
+/* pw-airplay - paced multi-speaker PCM feed into cliairplay stdin pipes
  *
- * OwnTone timestamps audio by the moment it reads it from the pipe, so the end
- * to end latency is only constant if the pipe is fed at a constant rate. The
- * sinks therefore don't write to the pipe directly: they push into a ring, and
- * a pacer on CLOCK_MONOTONIC (the clock OwnTone's player runs on) writes
- * exactly ENGINE_RATE frames per second, filling gaps with silence and
- * trimming any excess. Everything except start/stop runs on the data loop.
+ * Feeds one or more cliairplay child processes at a strict CLOCK_MONOTONIC
+ * rate from the realtime PipeWire data loop, optionally splitting stereo pairs
+ * into discrete (L, L) and (R, R) streams with zero heap allocation on the RT
+ * thread.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,28 +20,30 @@
 #include "util.h"
 #include "engine.h"
 
-#define RING_BYTES (1u << 18)				/* ~1.5 s */
+#define RING_BYTES (1u << 19)				/* 512 KiB (~1.36 s at 48k/24) */
 #define PACER_INTERVAL_NS (5 * SPA_NSEC_PER_MSEC)
-/* Ring cushion against the graph's quantum delivery jitter */
-#define TARGET_LEVEL_FRAMES (ENGINE_RATE * 40 / 1000)
-#define MAX_LEVEL_FRAMES (ENGINE_RATE * 120 / 1000)
-/* Writes up to PIPE_BUF are atomic, so we never write half a frame */
-#define WRITE_CHUNK 4096
-#define PIPE_SIZE (16 * 1024)
+#define WRITE_CHUNK 4096				/* <= PIPE_BUF: atomic frame writes */
+#define PIPE_SIZE (64 * 1024)
 
 struct engine {
 	struct pw_loop *loop;
 	struct spa_source *pacer;
-	char *fifo_path;
+	uint32_t sample_rate;
+	uint32_t bit_depth;
+	uint32_t frame_bytes;
+	uint32_t target_level_frames;
+	uint32_t max_level_frames;
 
 	/* Owned by the data thread once started */
-	int fd;
+	struct engine_stream_spec streams[ENGINE_MAX_STREAMS];
+	int n_streams;
 	void *owner;
 	struct spa_ringbuffer ring;
 	uint8_t *buf;
 	uint64_t t0;
 	uint64_t frames_out;
 	bool primed;
+	bool paused;
 
 	_Atomic uint64_t st_frames_out;
 	_Atomic uint64_t st_silence;
@@ -51,10 +51,20 @@ struct engine {
 	_Atomic uint32_t st_underruns;
 	_Atomic uint32_t st_level;
 	_Atomic bool broken;
-	bool running;	/* main thread view */
+	bool running;
 };
 
-static uint8_t silence[WRITE_CHUNK];
+struct start_msg {
+	struct engine_stream_spec streams[ENGINE_MAX_STREAMS];
+	int n_streams;
+};
+
+struct stop_msg {
+	int fds[ENGINE_MAX_STREAMS];
+	int n_fds;
+};
+
+static const uint8_t silence[WRITE_CHUNK];
 
 static uint64_t now_ns(void)
 {
@@ -64,25 +74,23 @@ static uint64_t now_ns(void)
 	return SPA_TIMESPEC_TO_NSEC(&ts);
 }
 
-uint32_t engine_target_level_ms(void)
+uint32_t engine_target_level_ms(const struct engine *e)
 {
-	/* Average ring level is the target plus half a pacer interval */
-	return TARGET_LEVEL_FRAMES * 1000 / ENGINE_RATE + PACER_INTERVAL_NS / SPA_NSEC_PER_MSEC / 2;
+	uint32_t ring_ms = e ? (e->target_level_frames * 1000 / e->sample_rate) : 40;
+	return ring_ms + PACER_INTERVAL_NS / SPA_NSEC_PER_MSEC / 2;
 }
 
-/* Returns false if the reader is gone */
-static bool pipe_write(struct engine *e, const uint8_t *data, uint32_t bytes)
+static bool fd_write(struct engine *e, int fd, const uint8_t *data, uint32_t bytes)
 {
 	while (bytes > 0) {
 		uint32_t len = SPA_MIN(bytes, (uint32_t)WRITE_CHUNK);
-		ssize_t res = write(e->fd, data, len);
+		ssize_t res = write(fd, data, len);
 
 		if (res < 0) {
 			if (errno == EINTR)
 				continue;
 			if (errno == EAGAIN) {
-				/* OwnTone isn't keeping up. Drop, but stay on the clock */
-				atomic_fetch_add(&e->st_dropped, bytes / ENGINE_FRAME_BYTES);
+				atomic_fetch_add(&e->st_dropped, bytes / e->frame_bytes);
 				return true;
 			}
 			return false;
@@ -93,32 +101,115 @@ static bool pipe_write(struct engine *e, const uint8_t *data, uint32_t bytes)
 	return true;
 }
 
+static void route_channels(uint8_t *dst, const uint8_t *src, uint32_t frames,
+			   uint32_t frame_bytes, enum speaker_channel ch)
+{
+	if (frame_bytes == 8) {
+		const int32_t *in = (const int32_t *)src;
+		int32_t *out = (int32_t *)dst;
+		int lane = (ch == SPEAKER_CHANNEL_RIGHT) ? 1 : 0;
+
+		for (uint32_t i = 0; i < frames; i++) {
+			int32_t s = in[i * 2 + lane];
+			out[i * 2 + 0] = s;
+			out[i * 2 + 1] = s;
+		}
+	} else {
+		const int16_t *in = (const int16_t *)src;
+		int16_t *out = (int16_t *)dst;
+		int lane = (ch == SPEAKER_CHANNEL_RIGHT) ? 1 : 0;
+
+		for (uint32_t i = 0; i < frames; i++) {
+			int16_t s = in[i * 2 + lane];
+			out[i * 2 + 0] = s;
+			out[i * 2 + 1] = s;
+		}
+	}
+}
+
+static bool fanout_pcm(struct engine *e, const uint8_t *data, uint32_t frames)
+{
+	uint8_t scratch[WRITE_CHUNK];
+	uint32_t chunk_frames = WRITE_CHUNK / e->frame_bytes;
+	bool all_ok = true;
+
+	for (int s = 0; s < e->n_streams; s++) {
+		int fd = e->streams[s].fd;
+		enum speaker_channel ch = e->streams[s].channel;
+
+		if (fd < 0) {
+			all_ok = false;
+			continue;
+		}
+		if (ch == SPEAKER_CHANNEL_STEREO) {
+			if (!fd_write(e, fd, data, frames * e->frame_bytes)) {
+				e->streams[s].fd = -1;
+				close(fd);
+				all_ok = false;
+			}
+			continue;
+		}
+
+		uint32_t rem = frames;
+		const uint8_t *p = data;
+		while (rem > 0) {
+			uint32_t n = SPA_MIN(rem, chunk_frames);
+			route_channels(scratch, p, n, e->frame_bytes, ch);
+			if (!fd_write(e, fd, scratch, n * e->frame_bytes)) {
+				e->streams[s].fd = -1;
+				close(fd);
+				all_ok = false;
+				break;
+			}
+			p += n * e->frame_bytes;
+			rem -= n;
+		}
+	}
+	return all_ok;
+}
+
 static bool write_silence(struct engine *e, uint32_t frames)
 {
-	uint32_t bytes = frames * ENGINE_FRAME_BYTES;
+	uint32_t bytes = frames * e->frame_bytes;
+	bool all_ok = true;
 
-	while (bytes > 0) {
-		uint32_t len = SPA_MIN(bytes, (uint32_t)sizeof(silence));
-		if (!pipe_write(e, silence, len))
-			return false;
-		bytes -= len;
+	for (int s = 0; s < e->n_streams; s++) {
+		int fd = e->streams[s].fd;
+		uint32_t rem = bytes;
+
+		if (fd < 0) {
+			all_ok = false;
+			continue;
+		}
+		while (rem > 0) {
+			uint32_t len = SPA_MIN(rem, (uint32_t)sizeof(silence));
+			if (!fd_write(e, fd, silence, len)) {
+				e->streams[s].fd = -1;
+				close(fd);
+				all_ok = false;
+				break;
+			}
+			rem -= len;
+		}
 	}
 	atomic_fetch_add(&e->st_silence, frames);
-	return true;
+	return all_ok;
 }
 
 static bool write_ring(struct engine *e, uint32_t index, uint32_t frames)
 {
-	uint32_t bytes = frames * ENGINE_FRAME_BYTES;
+	uint32_t bytes = frames * e->frame_bytes;
 	uint32_t offs = index & (RING_BYTES - 1);
-	uint32_t first = SPA_MIN(bytes, RING_BYTES - offs);
+	uint32_t first_bytes = SPA_MIN(bytes, RING_BYTES - offs);
+	uint32_t first_frames = first_bytes / e->frame_bytes;
+	bool ok = true;
 
-	if (!pipe_write(e, e->buf + offs, first))
-		return false;
-	if (bytes > first && !pipe_write(e, e->buf, bytes - first))
-		return false;
+	if (first_frames > 0 && !fanout_pcm(e, e->buf + offs, first_frames))
+		ok = false;
+	if (frames > first_frames && !fanout_pcm(e, e->buf, frames - first_frames))
+		ok = false;
 	spa_ringbuffer_read_update(&e->ring, index + bytes);
-	return true;
+	return ok;
 }
 
 static void on_pacer(void *data, uint64_t expirations)
@@ -129,34 +220,31 @@ static void on_pacer(void *data, uint64_t expirations)
 	int32_t filled;
 	bool ok = true;
 
-	if (e->fd < 0)
+	if (e->n_streams <= 0 || e->paused)
 		return;
 
 	now = now_ns();
-	target = (now - e->t0) * ENGINE_RATE / SPA_NSEC_PER_SEC;
+	target = (now - e->t0) * e->sample_rate / SPA_NSEC_PER_SEC;
 	if (target <= e->frames_out)
 		return;
 
-	if (target - e->frames_out > ENGINE_RATE) {
-		/* We were stalled for over a second (e.g. system suspend). Don't
-		 * try to catch up, just continue from now. */
+	if (target - e->frames_out > e->sample_rate) {
 		e->t0 = now;
 		e->frames_out = 0;
 		return;
 	}
-	need = target - e->frames_out;
+	need = (uint32_t)(target - e->frames_out);
 
 	filled = spa_ringbuffer_get_read_index(&e->ring, &index);
-	avail = filled > 0 ? (uint32_t)filled / ENGINE_FRAME_BYTES : 0;
+	avail = filled > 0 ? (uint32_t)filled / e->frame_bytes : 0;
 
-	if (!e->primed && avail >= TARGET_LEVEL_FRAMES)
+	if (!e->primed && avail >= e->target_level_frames)
 		e->primed = true;
 
 	if (e->primed) {
-		if (avail > MAX_LEVEL_FRAMES + need) {
-			/* Keep the added latency bounded */
-			uint32_t skip = avail - TARGET_LEVEL_FRAMES - need;
-			index += skip * ENGINE_FRAME_BYTES;
+		if (avail > e->max_level_frames + need) {
+			uint32_t skip = avail - e->target_level_frames - need;
+			index += skip * e->frame_bytes;
 			spa_ringbuffer_read_update(&e->ring, index);
 			avail -= skip;
 			atomic_fetch_add(&e->st_dropped, skip);
@@ -178,20 +266,21 @@ static void on_pacer(void *data, uint64_t expirations)
 	atomic_store(&e->st_level, avail);
 
 	if (!ok) {
-		pw_log_warn("pipe reader went away: %m");
-		close(e->fd);
-		e->fd = -1;
+		pw_log_warn("cliairplay stream pipe closed");
 		atomic_store(&e->broken, true);
 	}
 }
 
-struct engine *engine_new(struct pw_loop *data_loop, const char *fifo_path)
+struct engine *engine_new(struct pw_loop *data_loop, uint32_t sample_rate, uint32_t bit_depth)
 {
 	struct engine *e = xcalloc(1, sizeof(*e));
 
 	e->loop = data_loop;
-	e->fifo_path = xstrdup(fifo_path);
-	e->fd = -1;
+	e->sample_rate = sample_rate;
+	e->bit_depth = bit_depth;
+	e->frame_bytes = (bit_depth > 16 ? 4u : 2u) * ENGINE_CHANNELS;
+	e->target_level_frames = sample_rate * 40 / 1000;
+	e->max_level_frames = sample_rate * 120 / 1000;
 	e->buf = xcalloc(1, RING_BYTES);
 	spa_ringbuffer_init(&e->ring);
 	e->pacer = pw_loop_add_timer(e->loop, on_pacer, e);
@@ -205,7 +294,6 @@ void engine_free(struct engine *e)
 	engine_stop(e);
 	pw_loop_destroy_source(e->loop, e->pacer);
 	free(e->buf);
-	free(e->fifo_path);
 	free(e);
 }
 
@@ -213,12 +301,21 @@ static int do_start(struct spa_loop *loop, bool async, uint32_t seq,
 		    const void *data, size_t size, void *user_data)
 {
 	struct engine *e = user_data;
+	const struct start_msg *msg = data;
 	struct timespec value, interval;
 
-	e->fd = *(const int *)data;
+	for (int i = 0; i < e->n_streams; i++)
+		if (e->streams[i].fd >= 0)
+			close(e->streams[i].fd);
+
+	e->n_streams = msg->n_streams;
+	for (int i = 0; i < msg->n_streams; i++)
+		e->streams[i] = msg->streams[i];
+
 	e->t0 = now_ns();
 	e->frames_out = 0;
 	e->primed = false;
+	e->paused = false;
 	spa_ringbuffer_init(&e->ring);
 	atomic_store(&e->broken, false);
 
@@ -229,22 +326,22 @@ static int do_start(struct spa_loop *loop, bool async, uint32_t seq,
 	return 0;
 }
 
-int engine_start(struct engine *e)
+int engine_start(struct engine *e, const struct engine_stream_spec *streams, int n_streams)
 {
-	int fd;
+	struct start_msg msg = { 0 };
 
+	if (n_streams <= 0 || n_streams > ENGINE_MAX_STREAMS)
+		return -EINVAL;
 	if (e->running)
-		return 0;
+		engine_stop(e);
 
-	/* Fails with ENXIO if OwnTone doesn't have the pipe open */
-	fd = open(e->fifo_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-	if (fd < 0)
-		return -errno;
+	msg.n_streams = n_streams;
+	for (int i = 0; i < n_streams; i++) {
+		fcntl(streams[i].fd, F_SETPIPE_SZ, PIPE_SIZE);
+		msg.streams[i] = streams[i];
+	}
 
-	/* A small pipe bounds how much can pile up if OwnTone stalls */
-	fcntl(fd, F_SETPIPE_SZ, PIPE_SIZE);
-
-	pw_loop_invoke(e->loop, do_start, 0, &fd, sizeof(fd), true, e);
+	pw_loop_invoke(e->loop, do_start, 0, &msg, sizeof(msg), true, e);
 	e->running = true;
 	return 0;
 }
@@ -253,33 +350,58 @@ static int do_stop(struct spa_loop *loop, bool async, uint32_t seq,
 		   const void *data, size_t size, void *user_data)
 {
 	struct engine *e = user_data;
-	int *fd = *(int *const *)data;
+	struct stop_msg *out = *(struct stop_msg *const *)data;
 
 	pw_loop_update_timer(e->loop, e->pacer, NULL, NULL, false);
-	*fd = e->fd;
-	e->fd = -1;
+	out->n_fds = e->n_streams;
+	for (int i = 0; i < e->n_streams; i++) {
+		out->fds[i] = e->streams[i].fd;
+		e->streams[i].fd = -1;
+	}
+	e->n_streams = 0;
 	e->owner = NULL;
+	e->paused = false;
 	return 0;
 }
 
 void engine_stop(struct engine *e)
 {
-	int fd = -1, *fdp = &fd;
+	struct stop_msg out = { 0 }, *outp = &out;
 
 	if (!e->running)
 		return;
 
-	/* pw_loop_invoke copies data in, so pass a pointer to get the fd out.
-	 * Closing the pipe makes OwnTone stop playback (autostop on EOF). */
-	pw_loop_invoke(e->loop, do_stop, 0, &fdp, sizeof(fdp), true, e);
-	if (fd >= 0)
-		close(fd);
+	pw_loop_invoke(e->loop, do_stop, 0, &outp, sizeof(outp), true, e);
+	for (int i = 0; i < out.n_fds; i++)
+		if (out.fds[i] >= 0)
+			close(out.fds[i]);
 	e->running = false;
 }
 
 bool engine_running(struct engine *e)
 {
 	return e->running;
+}
+
+static int do_set_paused(struct spa_loop *loop, bool async, uint32_t seq,
+			 const void *data, size_t size, void *user_data)
+{
+	struct engine *e = user_data;
+	bool paused = *(const bool *)data;
+
+	e->paused = paused;
+	e->t0 = now_ns();
+	e->frames_out = 0;
+	e->primed = false;
+	spa_ringbuffer_init(&e->ring);
+	return 0;
+}
+
+void engine_set_paused(struct engine *e, bool paused)
+{
+	if (!e->running)
+		return;
+	pw_loop_invoke(e->loop, do_set_paused, 0, &paused, sizeof(paused), true, e);
 }
 
 static int do_set_owner(struct spa_loop *loop, bool async, uint32_t seq,
@@ -312,13 +434,13 @@ void engine_push(struct engine *e, void *owner, const void *data, uint32_t bytes
 	uint32_t index;
 	int32_t filled;
 
-	if (owner != e->owner || e->fd < 0)
+	if (owner != e->owner || e->n_streams <= 0 || e->paused)
 		return;
 
-	bytes -= bytes % ENGINE_FRAME_BYTES;
+	bytes -= bytes % e->frame_bytes;
 	filled = spa_ringbuffer_get_write_index(&e->ring, &index);
 	if (filled < 0 || (uint32_t)filled + bytes > RING_BYTES) {
-		atomic_fetch_add(&e->st_dropped, bytes / ENGINE_FRAME_BYTES);
+		atomic_fetch_add(&e->st_dropped, bytes / e->frame_bytes);
 		return;
 	}
 	spa_ringbuffer_write_data(&e->ring, e->buf, RING_BYTES,

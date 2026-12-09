@@ -1,8 +1,7 @@
 [Unit]
 Description=AirPlay 2 output for PipeWire
 Documentation=file://@PREFIX@/share/doc/pw-airplay/README.md
-Requires=pw-airplay-engine.service
-After=pipewire.service pipewire-pulse.service wireplumber.service pw-airplay-engine.service
+After=network-online.target avahi-daemon.service pipewire.service pipewire-pulse.service wireplumber.service
 Wants=pipewire.service
 
 [Service]

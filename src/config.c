@@ -2,16 +2,18 @@
 /* pw-airplay - AirPlay 2 sender integrated with PipeWire */
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#include <sys/stat.h>
 
 #include "util.h"
 #include "config.h"
+
+#ifndef CLIAIRPLAY_BIN
+#define CLIAIRPLAY_BIN "cliairplay"
+#endif
 
 static char *trim(char *s)
 {
@@ -25,7 +27,6 @@ static char *trim(char *s)
 	return s;
 }
 
-/* Splits "a, b, c" into a newly allocated array */
 static char **split_list(const char *value, int *n)
 {
 	char *copy = xstrdup(value), *tok, *save = NULL;
@@ -50,13 +51,22 @@ static void free_list(char **list, int n)
 	free(list);
 }
 
+static bool in_list(char *const *list, int n, const char *s)
+{
+	if (!s || !*s)
+		return false;
+	for (int i = 0; i < n; i++)
+		if (strcasecmp(list[i], s) == 0)
+			return true;
+	return false;
+}
+
 static bool parse_bool(const char *v)
 {
 	return strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 ||
 	       strcasecmp(v, "on") == 0 || strcmp(v, "1") == 0;
 }
 
-/* The machine's pretty hostname (as set in system settings), else hostname */
 static char *default_sender_name(void)
 {
 	char line[512], name[256] = "";
@@ -85,19 +95,24 @@ static void set_defaults(struct config *cfg)
 {
 	const char *home = getenv("HOME");
 	const char *xdg_data = getenv("XDG_DATA_HOME");
+	const char *xdg_runtime = getenv("XDG_RUNTIME_DIR");
+	const char *env_bin = getenv("PW_AIRPLAY_CLIAIRPLAY");
 	char buf[4096];
 
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->idle_timeout_s = 30;
 	cfg->pause_timeout_s = 300;
 	cfg->now_playing = true;
-	cfg->start_buffer_ms = 2250;
-	cfg->pipe_start_buffer_ms = 100;
+	cfg->start_buffer_ms = 2000;
 	cfg->latency_offset_ms = 0;
-	cfg->api_port = 3689;
+	cfg->dacp_port = 3689;
+	cfg->sample_rate = 48000;
+	cfg->bit_depth = 24;
+	cfg->stereo_pair_split = true;
 	cfg->all_speakers_sink = true;
 	cfg->sender_name = default_sender_name();
 	cfg->engine_log_level = xstrdup("log");
+	cfg->cliairplay_bin = xstrdup(env_bin && *env_bin ? env_bin : CLIAIRPLAY_BIN);
 	cfg->all_speakers_name = xstrdup("All speakers");
 
 	if (xdg_data && *xdg_data)
@@ -105,18 +120,20 @@ static void set_defaults(struct config *cfg)
 	else
 		snprintf(buf, sizeof(buf), "%s/.local/share/pw-airplay", home ? home : "/tmp");
 	cfg->data_dir = xstrdup(buf);
-	snprintf(buf, sizeof(buf), "%s/pipes/pw-airplay", cfg->data_dir);
-	cfg->fifo_path = xstrdup(buf);
-	/* OwnTone reads metadata from the pipe's name + ".metadata" */
-	snprintf(buf, sizeof(buf), "%s/pipes/pw-airplay.metadata", cfg->data_dir);
-	cfg->metadata_fifo_path = xstrdup(buf);
-	/* Not in pipes/, which OwnTone scans for audio */
-	snprintf(buf, sizeof(buf), "%s/control/remote", cfg->data_dir);
-	cfg->remote_fifo_path = xstrdup(buf);
+
+	if (xdg_runtime && *xdg_runtime)
+		snprintf(buf, sizeof(buf), "%s/pw-airplay", xdg_runtime);
+	else
+		snprintf(buf, sizeof(buf), "/tmp/pw-airplay-%u", (unsigned)getuid());
+	cfg->runtime_dir = xstrdup(buf);
+
+	snprintf(buf, sizeof(buf), "%s/state.conf", cfg->data_dir);
+	cfg->state_path = xstrdup(buf);
 }
 
 int config_load(struct config *cfg, const char *path)
 {
+	const char *env_bin = getenv("PW_AIRPLAY_CLIAIRPLAY");
 	struct group_cfg *group = NULL, **group_tail;
 	char line[4096];
 	int lineno = 0;
@@ -188,17 +205,40 @@ int config_load(struct config *cfg, const char *path)
 		else if (strcmp(key, "start_buffer_ms") == 0)
 			cfg->start_buffer_ms = atoi(value);
 		else if (strcmp(key, "pipe_start_buffer_ms") == 0)
-			cfg->pipe_start_buffer_ms = atoi(value);
+			(void)value; /* kept for config compatibility */
 		else if (strcmp(key, "latency_offset_ms") == 0)
 			cfg->latency_offset_ms = atoi(value);
-		else if (strcmp(key, "api_port") == 0)
-			cfg->api_port = atoi(value);
-		else if (strcmp(key, "engine_log_level") == 0) {
+		else if (strcmp(key, "dacp_port") == 0 || strcmp(key, "api_port") == 0)
+			cfg->dacp_port = atoi(value);
+		else if (strcmp(key, "sample_rate") == 0) {
+			int sr = atoi(value);
+			if (sr == 44100 || sr == 48000)
+				cfg->sample_rate = sr;
+			else
+				fprintf(stderr, "%s:%d: sample_rate must be 44100 or 48000\n", path, lineno);
+		} else if (strcmp(key, "bit_depth") == 0) {
+			int bd = atoi(value);
+			if (bd == 16 || bd == 24)
+				cfg->bit_depth = bd;
+			else
+				fprintf(stderr, "%s:%d: bit_depth must be 16 or 24\n", path, lineno);
+		} else if (strcmp(key, "stereo_pair_split") == 0)
+			cfg->stereo_pair_split = parse_bool(value);
+		else if (strcmp(key, "left_speakers") == 0) {
+			free_list(cfg->left_speakers, cfg->n_left_speakers);
+			cfg->left_speakers = split_list(value, &cfg->n_left_speakers);
+		} else if (strcmp(key, "right_speakers") == 0) {
+			free_list(cfg->right_speakers, cfg->n_right_speakers);
+			cfg->right_speakers = split_list(value, &cfg->n_right_speakers);
+		} else if (strcmp(key, "engine_log_level") == 0) {
 			if (strcmp(value, "log") == 0 || strcmp(value, "info") == 0 || strcmp(value, "debug") == 0) {
 				free(cfg->engine_log_level);
 				cfg->engine_log_level = xstrdup(value);
 			} else
 				fprintf(stderr, "%s:%d: engine_log_level must be log, info or debug\n", path, lineno);
+		} else if (strcmp(key, "cliairplay") == 0 && *value && !(env_bin && *env_bin)) {
+			free(cfg->cliairplay_bin);
+			cfg->cliairplay_bin = xstrdup(value);
 		} else if (strcmp(key, "sender_name") == 0 && *value) {
 			free(cfg->sender_name);
 			cfg->sender_name = xstrdup(value);
@@ -215,11 +255,10 @@ int config_load(struct config *cfg, const char *path)
 	}
 	fclose(f);
 
-	/* AirPlay devices ignore a start buffer below their own 250 ms latency */
-	if (cfg->start_buffer_ms < 500)
-		cfg->start_buffer_ms = 500;
-	if (cfg->pipe_start_buffer_ms < 20)
-		cfg->pipe_start_buffer_ms = 20;
+	if (cfg->start_buffer_ms < 600)
+		cfg->start_buffer_ms = 600;
+	if (cfg->start_buffer_ms > 3000)
+		cfg->start_buffer_ms = 3000;
 	if (cfg->idle_timeout_s < 1)
 		cfg->idle_timeout_s = 1;
 	if (cfg->pause_timeout_s < cfg->idle_timeout_s)
@@ -238,109 +277,98 @@ void config_free(struct config *cfg)
 		free(g);
 	}
 	free_list(cfg->hidden, cfg->n_hidden);
+	free_list(cfg->left_speakers, cfg->n_left_speakers);
+	free_list(cfg->right_speakers, cfg->n_right_speakers);
 	free(cfg->all_speakers_name);
 	free(cfg->sender_name);
 	free(cfg->engine_log_level);
+	free(cfg->cliairplay_bin);
 	free(cfg->config_path);
 	free(cfg->data_dir);
-	free(cfg->fifo_path);
-	free(cfg->metadata_fifo_path);
-	free(cfg->remote_fifo_path);
+	free(cfg->runtime_dir);
+	free(cfg->state_path);
 }
 
 bool config_is_hidden(const struct config *cfg, const char *name)
 {
-	for (int i = 0; i < cfg->n_hidden; i++)
-		if (strcasecmp(cfg->hidden[i], name) == 0)
-			return true;
-	return false;
+	return in_list(cfg->hidden, cfg->n_hidden, name);
 }
 
-/* The engine config is derived from ours, so there is a single place to edit */
-int config_write_owntone_conf(const struct config *cfg, const char *path)
+int config_debug_level(const struct config *cfg)
 {
-	const char *user = getenv("USER");
-	char tmp[4096], password[33], sender[256];
-	int fd;
-	unsigned char rnd[16];
-	FILE *f;
+	if (cfg->engine_log_level && strcmp(cfg->engine_log_level, "debug") == 0)
+		return 5;
+	if (cfg->engine_log_level && strcmp(cfg->engine_log_level, "info") == 0)
+		return 3;
+	return 2;
+}
 
-	f = fopen("/dev/urandom", "r");
-	if (!f || fread(rnd, 1, sizeof(rnd), f) != sizeof(rnd)) {
-		if (f)
-			fclose(f);
-		return -EIO;
+enum speaker_channel config_explicit_channel(const struct config *cfg,
+					     const char *name, const char *id)
+{
+	if (in_list(cfg->left_speakers, cfg->n_left_speakers, name) ||
+	    in_list(cfg->left_speakers, cfg->n_left_speakers, id))
+		return SPEAKER_CHANNEL_LEFT;
+	if (in_list(cfg->right_speakers, cfg->n_right_speakers, name) ||
+	    in_list(cfg->right_speakers, cfg->n_right_speakers, id))
+		return SPEAKER_CHANNEL_RIGHT;
+	return SPEAKER_CHANNEL_STEREO;
+}
+
+static enum speaker_channel infer_name_channel(const char *name)
+{
+	size_t len;
+	bool has_left, has_right;
+
+	if (!name || !*name)
+		return SPEAKER_CHANNEL_STEREO;
+	has_left = strcasestr(name, "left") != NULL;
+	has_right = strcasestr(name, "right") != NULL;
+	if (has_left && !has_right)
+		return SPEAKER_CHANNEL_LEFT;
+	if (has_right && !has_left)
+		return SPEAKER_CHANNEL_RIGHT;
+
+	/* Suffix convention: "PodL" / "Pod L" / "Pod-L" vs "PodR" / "Pod R" / "Pod-R" */
+	len = strlen(name);
+	if (len >= 2) {
+		char last = name[len - 1];
+		char prev = name[len - 2];
+		bool boundary = prev == ' ' || prev == '-' || prev == '_' || islower((unsigned char)prev);
+
+		if (boundary && (last == 'L' || (prev != '_' && !islower((unsigned char)prev) && last == 'l')))
+			return SPEAKER_CHANNEL_LEFT;
+		if (boundary && (last == 'R' || (prev != '_' && !islower((unsigned char)prev) && last == 'r')))
+			return SPEAKER_CHANNEL_RIGHT;
 	}
-	fclose(f);
-	for (int i = 0; i < 16; i++)
-		sprintf(password + i * 2, "%02x", rnd[i]);
+	return SPEAKER_CHANNEL_STEREO;
+}
 
-	/* libconfuse string: no quotes or backslashes */
-	{
-		size_t j = 0;
+bool config_detect_pair_channels(const struct config *cfg,
+				 const char *name0, const char *id0,
+				 const char *name1, const char *id1,
+				 enum speaker_channel *ch0,
+				 enum speaker_channel *ch1)
+{
+	enum speaker_channel c0, c1;
 
-		for (const char *p = cfg->sender_name; *p && j + 1 < sizeof(sender); p++)
-			if (*p != '"' && *p != '\\' && (unsigned char)*p >= 0x20)
-				sender[j++] = *p;
-		sender[j] = '\0';
+	*ch0 = SPEAKER_CHANNEL_STEREO;
+	*ch1 = SPEAKER_CHANNEL_STEREO;
+	if (!cfg->stereo_pair_split)
+		return false;
+
+	c0 = config_explicit_channel(cfg, name0, id0);
+	c1 = config_explicit_channel(cfg, name1, id1);
+	if (c0 == SPEAKER_CHANNEL_STEREO)
+		c0 = infer_name_channel(name0);
+	if (c1 == SPEAKER_CHANNEL_STEREO)
+		c1 = infer_name_channel(name1);
+
+	if ((c0 == SPEAKER_CHANNEL_LEFT && c1 == SPEAKER_CHANNEL_RIGHT) ||
+	    (c0 == SPEAKER_CHANNEL_RIGHT && c1 == SPEAKER_CHANNEL_LEFT)) {
+		*ch0 = c0;
+		*ch1 = c1;
+		return true;
 	}
-
-	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-	/* It holds the library password */
-	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (fd < 0 || fchmod(fd, 0600) < 0 || !(f = fdopen(fd, "w"))) {
-		int err = errno;
-
-		if (fd >= 0)
-			close(fd);
-		return -err;
-	}
-
-	fprintf(f,
-		"# Generated by pw-airplayd from %s - do not edit, changes are overwritten.\n"
-		"general {\n"
-		"\tuid = \"%s\"\n"
-		"\tdb_path = \"%s/cache/songs3.db\"\n"
-		"\tcache_dir = \"%s/cache\"\n"
-		"\tlogfile = \"%s/log/owntone.log\"\n"
-		"\tloglevel = %s\n"
-		/* The HTTP server must be reachable from the LAN for DACP (speakers
-		 * reporting volume changes). The control API only trusts localhost,
-		 * and the library share is locked with a throwaway password. */
-		"\ttrusted_networks = { \"localhost\" }\n"
-		"\twebsocket_port = 0\n"
-		"\tmdns_publish = false\n"
-		"\tspeaker_autoselect = no\n"
-		/* Recent HomePod firmware (27.x) answers 403 to anything else */
-		"\tuser_agent = \"AirPlay/999.0.0\"\n"
-		"\tstart_buffer_ms = %d\n"
-		"}\n"
-		"library {\n"
-		"\tname = \"%s\"\n"
-		"\tpassword = \"%s\"\n"
-		"\tport = %d\n"
-		"\tdirectories = { \"%s/pipes\" }\n"
-		"\tpodcasts = { }\n"
-		"\taudiobooks = { }\n"
-		"\tcompilations = { }\n"
-		"\tpipe_autostart = true\n"
-		"\tpipe_sample_rate = 44100\n"
-		"\tpipe_bits_per_sample = 16\n"
-		"\tpipe_start_buffer_ms = %d\n"
-		"\tpipe_remote_fifo = \"%s\"\n"
-		"}\n"
-		"audio {\n"
-		"\ttype = \"disabled\"\n"
-		"}\n",
-		cfg->config_path, user ? user : "nobody",
-		cfg->data_dir, cfg->data_dir, cfg->data_dir, cfg->engine_log_level,
-		cfg->start_buffer_ms, sender, password, cfg->api_port, cfg->data_dir,
-		cfg->pipe_start_buffer_ms, cfg->now_playing ? cfg->remote_fifo_path : "");
-
-	for (int i = 0; i < cfg->n_hidden; i++)
-		fprintf(f, "airplay \"%s\" {\n\texclude = true\n}\n", cfg->hidden[i]);
-
-	if (fclose(f) != 0 || rename(tmp, path) != 0)
-		return -errno;
-	return 0;
+	return false;
 }

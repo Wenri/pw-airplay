@@ -1,32 +1,29 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* pw-airplay - "Now Playing" on the speakers and remote control from them
  *
- * Like macOS: the speakers (and an iPhone looking at them) show what is
- * playing, and their play/pause/next/previous controls act on the application.
+ * Like macOS: the speakers (and an iPhone/Home app inspecting them) show what
+ * is playing, and their play/pause/next/previous controls act on the desktop
+ * media player.
  *
  * - Which application: the MPRIS player whose process feeds the owner sink,
- *   found by following PipeWire links from the sink to the stream nodes and
- *   matching their process (or, failing that, application name).
- * - Metadata goes to OwnTone's metadata pipe, in the shairport-sync format it
- *   reads, from a writer thread (artwork may need fetching, writes may block).
- * - Pause: when the app pauses we pause AirPlay too, so the speakers show it as
- *   paused instead of playing silence; resuming goes through OwnTone's live
- *   trim, so latency stays the same.
- * - Commands: OwnTone (patched) writes remote commands to a fifo instead of
- *   acting on them while our pipe plays; we pass them on over MPRIS.
+ *   found by following PipeWire links from the sink to stream nodes and
+ *   matching their process tree (or application name).
+ * - Artwork is fetched asynchronously on a worker thread (file:// or http(s)://)
+ *   into a private runtime image file so main-loop operations never block, then
+ *   delivered to cliairplay over its command pipe in one SENDMETA batch.
+ * - Pause: when the app pauses we pause AirPlay too via cliairplay's warm
+ *   ACTION=PAUSE splice; resuming flushes stale packets and re-anchors at
+ *   start_buffer_ms so A/V sync stays unchanged.
  */
 #include <ctype.h>
-#include <stdatomic.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -36,15 +33,10 @@
 #include "mpris.h"
 #include "nowplaying.h"
 
-/* OwnTone refuses bigger pictures */
 #define ARTWORK_MAX (1024 * 1024)
-#define WRITE_TIMEOUT_MS 2000
 /* App reports paused and no audio for this long: pause AirPlay */
 #define PAUSE_DELAY_NS (700 * SPA_NSEC_PER_MSEC)
 #define RECENT_AUDIO_NS (300 * SPA_NSEC_PER_MSEC)
-/* Progress, as OwnTone expects it, is in samples from an arbitrary non-zero base */
-#define PROGRESS_RATE 44100
-#define PROGRESS_BASE 1000000
 
 struct stream_node {
 	uint32_t id;
@@ -66,26 +58,11 @@ struct link_info {
 	struct link_info *next;
 };
 
-enum job_kind {
-	JOB_ITEM,	/* write data */
-	JOB_TRACK,	/* write data, then the artwork at art_url, then suffix */
-	JOB_OPEN,	/* try to open the pipe */
-	JOB_CLOSE,	/* drop the pipe */
-};
-
-struct job {
-	enum job_kind kind;
-	char *data;
-	size_t len;
-	char *art_url;
-	char *suffix;
-	size_t suffix_len;
-	struct job *next;
-};
-
 struct nowplaying {
 	struct pw_loop *loop;
-	struct ot_client *ot;
+	struct backend *backend;
+	char *runtime_dir;
+
 	struct pw_registry *registry;
 	struct spa_hook registry_listener;
 	struct stream_node *nodes;
@@ -95,122 +72,26 @@ struct nowplaying {
 	char *player;		/* bus name of the app we show */
 
 	struct sink *owner;
-	bool ot_paused;
-	uint64_t paused_since;
+	bool paused;
 
 	/* What we last told the speakers */
 	char *sent_key;
 	char *sent_status;
 	uint32_t sent_seek_serial;
 
-	/* Remote commands from OwnTone */
-	int remote_fd;
-	struct spa_source *remote_io;
-	char remote_buf[256];
-	size_t remote_len;
-
-	/* Writer thread */
-	char *metadata_path;
+	/* Artwork fetch worker */
+	struct spa_source *art_event;
 	pthread_t thread;
 	pthread_mutex_t lock;
 	pthread_cond_t cond;
-	struct job *jobs;
 	bool quit;
-	int metadata_fd;	/* writer thread only */
-	/* OwnTone (re)opened the metadata pipe: everything must be sent again */
-	_Atomic bool resync;
-	_Atomic bool connected;
-	uint64_t last_probe;
-	char *art_cache_url;	/* writer thread only */
-	char *art_cache_item;
-	size_t art_cache_len;
+	char *want_art_url;
+	char *cached_art_url;
+	char *cached_art_path;
+	int art_slot;
 };
 
-static const char b64chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static char *base64(const uint8_t *in, size_t len, size_t *out_len)
-{
-	char *out = xmalloc((len + 2) / 3 * 4 + 1), *p = out;
-
-	for (size_t i = 0; i < len; i += 3) {
-		uint32_t v = in[i] << 16 | (i + 1 < len ? in[i + 1] << 8 : 0) | (i + 2 < len ? in[i + 2] : 0);
-
-		*p++ = b64chars[(v >> 18) & 63];
-		*p++ = b64chars[(v >> 12) & 63];
-		*p++ = i + 1 < len ? b64chars[(v >> 6) & 63] : '=';
-		*p++ = i + 2 < len ? b64chars[v & 63] : '=';
-	}
-	*p = '\0';
-	*out_len = p - out;
-	return out;
-}
-
-/* One item of shairport-sync's metadata pipe format, which OwnTone parses */
-static char *make_item(const char *type, const char *code, const void *data, size_t len, size_t *out_len)
-{
-	size_t b64_len;
-	char *b64 = base64(data, len, &b64_len);
-	size_t size = b64_len + 160;
-	char *item = xmalloc(size);
-	uint32_t t = (uint32_t)type[0] << 24 | type[1] << 16 | type[2] << 8 | type[3];
-	uint32_t c = (uint32_t)code[0] << 24 | code[1] << 16 | code[2] << 8 | code[3];
-
-	*out_len = snprintf(item, size,
-			    "<item><type>%08x</type><code>%08x</code><length>%zu</length>\n"
-			    "<data encoding=\"base64\">\n%s</data></item>\n",
-			    t, c, len, b64);
-	free(b64);
-	return item;
-}
-
-/* ----------------------------- Writer thread ------------------------------ */
-
-static void writer_close(struct nowplaying *np)
-{
-	if (np->metadata_fd >= 0)
-		close(np->metadata_fd);
-	np->metadata_fd = -1;
-	atomic_store(&np->connected, false);
-}
-
-/* OwnTone only has the pipe open while playing ours. Whatever was written
- * before is lost, so the main thread resends everything once we're in. */
-static bool writer_open(struct nowplaying *np)
-{
-	if (np->metadata_fd >= 0)
-		return true;
-	np->metadata_fd = open(np->metadata_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-	if (np->metadata_fd < 0)
-		return false;
-	atomic_store(&np->connected, true);
-	atomic_store(&np->resync, true);
-	return true;
-}
-
-static bool writer_write(struct nowplaying *np, const char *data, size_t len)
-{
-	if (!writer_open(np))
-		return false;
-	while (len > 0) {
-		struct pollfd pfd = { .fd = np->metadata_fd, .events = POLLOUT };
-		ssize_t res;
-
-		if (poll(&pfd, 1, WRITE_TIMEOUT_MS) <= 0 || (pfd.revents & (POLLERR | POLLHUP))) {
-			writer_close(np);
-			return false;
-		}
-		res = write(np->metadata_fd, data, len);
-		if (res < 0) {
-			if (errno == EAGAIN || errno == EINTR)
-				continue;
-			writer_close(np);
-			return false;
-		}
-		data += res;
-		len -= res;
-	}
-	return true;
-}
+/* ----------------------------- Artwork worker ----------------------------- */
 
 struct fetch {
 	uint8_t *data;
@@ -233,7 +114,6 @@ static size_t on_fetch(char *data, size_t size, size_t nmemb, void *user)
 	return len;
 }
 
-/* Artwork comes as file:// (most players) or http(s):// (e.g. Spotify) */
 static bool fetch_artwork(const char *url, struct fetch *f)
 {
 	memset(f, 0, sizeof(*f));
@@ -268,7 +148,7 @@ static bool fetch_artwork(const char *url, struct fetch *f)
 		curl_easy_setopt(curl, CURLOPT_WRITEDATA, f);
 		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L);
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 3500L);
 		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 #if CURL_AT_LEAST_VERSION(7, 85, 0)
 		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
@@ -288,122 +168,68 @@ static bool is_image(const uint8_t *d, size_t len)
 	       (len > 8 && memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0);
 }
 
-/* Returns the PICT item for url, fetching it unless it's the last one */
-static const char *writer_artwork(struct nowplaying *np, const char *url, size_t *len)
+static char *write_artwork_file(const char *runtime_dir, int slot, const uint8_t *data, size_t len)
 {
-	struct fetch f;
+	char tmp[PATH_MAX], dst[PATH_MAX];
+	FILE *f;
 
-	*len = 0;
-	if (!url)
+	snprintf(tmp, sizeof(tmp), "%s/artwork-%d.tmp", runtime_dir, (int)getpid());
+	snprintf(dst, sizeof(dst), "%s/artwork-%d-%d.img", runtime_dir, (int)getpid(), slot);
+	f = fopen(tmp, "wb");
+	if (!f)
 		return NULL;
-
-	if (!np->art_cache_url || strcmp(np->art_cache_url, url) != 0) {
-		free(np->art_cache_url);
-		free(np->art_cache_item);
-		np->art_cache_url = xstrdup(url);
-		np->art_cache_item = NULL;
-		np->art_cache_len = 0;
-
-		if (fetch_artwork(url, &f) && is_image(f.data, f.len))
-			np->art_cache_item = make_item("ssnc", "PICT", f.data, f.len, &np->art_cache_len);
-		else
-			pw_log_info("no usable artwork at %s", url);
-		free(f.data);
+	if (fwrite(data, 1, len, f) != len) {
+		fclose(f);
+		unlink(tmp);
+		return NULL;
 	}
-	*len = np->art_cache_len;
-	return np->art_cache_item;
+	if (fclose(f) != 0 || rename(tmp, dst) < 0) {
+		unlink(tmp);
+		return NULL;
+	}
+	return xstrdup(dst);
 }
 
-/* OwnTone pushes metadata to the speakers after every read of the pipe, so
- * a track change goes out in a single write */
-static void writer_track(struct nowplaying *np, struct job *job)
-{
-	size_t art_len, len;
-	const char *art = writer_artwork(np, job->art_url, &art_len);
-	char *buf;
-
-	len = job->len + art_len + job->suffix_len;
-	if (!(buf = malloc(len)))
-		return;
-	memcpy(buf, job->data, job->len);
-	if (art)
-		memcpy(buf + job->len, art, art_len);
-	memcpy(buf + job->len + art_len, job->suffix, job->suffix_len);
-	writer_write(np, buf, len);
-	free(buf);
-}
-
-static void *writer_thread(void *arg)
+static void *art_worker(void *arg)
 {
 	struct nowplaying *np = arg;
 
 	pthread_mutex_lock(&np->lock);
 	while (!np->quit) {
-		struct job *job = np->jobs;
+		char *url = np->want_art_url;
+		struct fetch f = { 0 };
+		char *saved_path = NULL;
+		int slot;
 
-		if (!job) {
+		if (!url) {
 			pthread_cond_wait(&np->cond, &np->lock);
 			continue;
 		}
-		np->jobs = job->next;
+		np->want_art_url = NULL;
+		if (np->cached_art_url && strcmp(np->cached_art_url, url) == 0) {
+			free(url);
+			continue;
+		}
+		slot = np->art_slot;
+		np->art_slot ^= 1;
 		pthread_mutex_unlock(&np->lock);
 
-		switch (job->kind) {
-		case JOB_ITEM:
-			writer_write(np, job->data, job->len);
-			break;
-		case JOB_TRACK:
-			writer_track(np, job);
-			break;
-		case JOB_OPEN:
-			writer_open(np);
-			break;
-		case JOB_CLOSE:
-			writer_close(np);
-			break;
-		}
-		free(job->data);
-		free(job->art_url);
-		free(job->suffix);
-		free(job);
+		if (fetch_artwork(url, &f) && is_image(f.data, f.len))
+			saved_path = write_artwork_file(np->runtime_dir, slot, f.data, f.len);
+		else
+			pw_log_info("no usable artwork at %s", url);
+		free(f.data);
 
 		pthread_mutex_lock(&np->lock);
+		free(np->cached_art_url);
+		free(np->cached_art_path);
+		np->cached_art_url = url;
+		np->cached_art_path = saved_path;
+		if (!np->quit && np->art_event)
+			pw_loop_signal_event(np->loop, np->art_event);
 	}
 	pthread_mutex_unlock(&np->lock);
-	writer_close(np);
 	return NULL;
-}
-
-static void queue(struct nowplaying *np, struct job *job)
-{
-	struct job **tail;
-
-	pthread_mutex_lock(&np->lock);
-	for (tail = &np->jobs; *tail; tail = &(*tail)->next)
-		;
-	*tail = job;
-	pthread_cond_signal(&np->cond);
-	pthread_mutex_unlock(&np->lock);
-}
-
-static void queue_simple(struct nowplaying *np, enum job_kind kind)
-{
-	struct job *job = xcalloc(1, sizeof(*job));
-
-	job->kind = kind;
-	queue(np, job);
-}
-
-/* Appends a text item to buf */
-static void append_text(char **buf, size_t *len, const char *code, const char *value)
-{
-	size_t item_len;
-	char *item = make_item("core", code, value ? value : "", value ? strlen(value) : 0, &item_len);
-
-	*buf = xrealloc(*buf, *len + item_len);
-	memcpy(*buf + *len, item, item_len);
-	*len += item_len;
-	free(item);
 }
 
 /* ------------------------------ PipeWire graph ---------------------------- */
@@ -438,7 +264,6 @@ static void on_node_info(void *data, const struct pw_node_info *info)
 		free(n->binary);
 		n->binary = xstrdup(s);
 	}
-	/* Flatpak app id, or the app's own id */
 	if ((s = spa_dict_lookup(info->props, "pipewire.access.portal.app_id")) ||
 	    (s = spa_dict_lookup(info->props, PW_KEY_APP_ID))) {
 		free(n->app_id);
@@ -497,8 +322,6 @@ static void on_global(void *data, uint32_t id, uint32_t permissions, const char 
 
 	if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0 &&
 	    (s = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS)) && strcmp(s, "Stream/Output/Audio") == 0) {
-		/* The registry only has a subset of the properties, the process
-		 * id needs the full node info */
 		struct stream_node *n = xcalloc(1, sizeof(*n));
 
 		n->id = id;
@@ -556,7 +379,6 @@ static uint32_t parent_pid(uint32_t pid)
 	return ppid;
 }
 
-/* Browsers play audio from a child process of the one owning the bus name */
 static bool same_process_tree(uint32_t a, uint32_t b)
 {
 	uint32_t p;
@@ -573,14 +395,13 @@ static bool same_process_tree(uint32_t a, uint32_t b)
 	return false;
 }
 
-/* Lowercase alphanumerics only, "org.mozilla.firefox" -> "orgmozillafirefox" */
 static void normalize(char *out, size_t size, const char *in)
 {
 	size_t j = 0;
 
 	for (; in && *in && j + 1 < size; in++)
 		if (isalnum((unsigned char)*in))
-			out[j++] = tolower((unsigned char)*in);
+			out[j++] = (char)tolower((unsigned char)*in);
 	out[j] = '\0';
 }
 
@@ -602,12 +423,10 @@ static bool player_matches_name(const struct mpris_player *p, const struct strea
 	char suffix[128];
 	const char *base;
 
-	/* org.mpris.MediaPlayer2.firefox.instance_1_23 -> firefox */
 	snprintf(suffix, sizeof(suffix), "%s", p->bus_name + strlen("org.mpris.MediaPlayer2."));
 	if (strchr(suffix, '.'))
 		*strchr(suffix, '.') = '\0';
 	pnames[2] = suffix;
-	/* com.spotify.Client -> Client is useless, but the whole id is compared */
 	base = p->desktop_entry ? strrchr(p->desktop_entry, '.') : NULL;
 	pnames[3] = base ? base + 1 : NULL;
 
@@ -634,7 +453,6 @@ static int player_score(struct nowplaying *np, const struct mpris_player *p, uin
 				best = SPA_MAX(best, 2);
 		}
 	}
-	/* Among equals, the one actually playing */
 	return best * 2 + (p->status && strcmp(p->status, "Playing") == 0);
 }
 
@@ -651,15 +469,11 @@ static struct mpris_player *select_player(struct nowplaying *np)
 	for (struct mpris_player *p = mpris_players(np->mpris); p; p = p->next) {
 		int score = player_score(np, p, sink_node);
 
-		/* A playing app not linked to our sink isn't ours: score 1 needs
-		 * no other candidate, and then only as a last resort */
 		if (score > best_score) {
 			best = p;
 			best_score = score;
 		}
 	}
-	/* Score 1 means "playing, but no link to our sink found"; accept it
-	 * only if it's the only player playing */
 	if (best && best_score == 1) {
 		int playing = 0;
 
@@ -673,41 +487,53 @@ static struct mpris_player *select_player(struct nowplaying *np)
 
 /* -------------------------------- Updates --------------------------------- */
 
-static void progress_item(struct nowplaying *np, struct mpris_player *p, char **buf, size_t *len)
+static void player_times(struct nowplaying *np, struct mpris_player *p, int *duration_s, int *progress_s)
 {
 	int64_t pos_us = 0;
-	char value[96];
-	uint64_t pos, end;
 
 	if (mpris_position(np->mpris, p, &pos_us) < 0 || pos_us < 0)
 		pos_us = 0;
-	pos = PROGRESS_BASE + (uint64_t)pos_us * PROGRESS_RATE / SPA_USEC_PER_SEC;
-	end = p->length_us > 0 ? PROGRESS_BASE + (uint64_t)p->length_us * PROGRESS_RATE / SPA_USEC_PER_SEC
-			       : PROGRESS_BASE;
-	snprintf(value, sizeof(value), "%u/%" PRIu64 "/%" PRIu64, PROGRESS_BASE, pos, end);
-	append_text(buf, len, "prgr", value);
+	*progress_s = (int)(pos_us / SPA_USEC_PER_SEC);
+	*duration_s = p->length_us > 0 ? (int)(p->length_us / SPA_USEC_PER_SEC) : 0;
 }
 
 static void send_progress(struct nowplaying *np, struct mpris_player *p)
 {
-	struct job *job = xcalloc(1, sizeof(*job));
+	struct backend_metadata md = { .progress_only = true };
 
-	job->kind = JOB_ITEM;
-	progress_item(np, p, &job->data, &job->len);
-	queue(np, job);
+	player_times(np, p, &md.duration_s, &md.progress_s);
+	backend_send_metadata(np->backend, &md);
 }
 
-static void send_track(struct nowplaying *np, struct mpris_player *p)
+/* Returns true if the track metadata (including resolved artwork) was sent, or
+ * false if we queued an asynchronous artwork fetch and will finish on signal. */
+static bool try_send_track(struct nowplaying *np, struct mpris_player *p)
 {
-	struct job *job = xcalloc(1, sizeof(*job));
+	struct backend_metadata md = { 0 };
+	char *art_path = NULL;
 
-	job->kind = JOB_TRACK;
-	append_text(&job->data, &job->len, "minm", p->title);
-	append_text(&job->data, &job->len, "asar", p->artist);
-	append_text(&job->data, &job->len, "asal", p->album);
-	job->art_url = p->art_url ? xstrdup(p->art_url) : NULL;
-	progress_item(np, p, &job->suffix, &job->suffix_len);
-	queue(np, job);
+	if (p->art_url && *p->art_url) {
+		pthread_mutex_lock(&np->lock);
+		if (!np->cached_art_url || strcmp(np->cached_art_url, p->art_url) != 0) {
+			free(np->want_art_url);
+			np->want_art_url = xstrdup(p->art_url);
+			pthread_cond_signal(&np->cond);
+			pthread_mutex_unlock(&np->lock);
+			return false;
+		}
+		if (np->cached_art_path)
+			art_path = xstrdup(np->cached_art_path);
+		pthread_mutex_unlock(&np->lock);
+	}
+
+	md.title = p->title;
+	md.artist = p->artist;
+	md.album = p->album;
+	md.artwork_path = art_path;
+	player_times(np, p, &md.duration_s, &md.progress_s);
+	backend_send_metadata(np->backend, &md);
+	free(art_path);
+	return true;
 }
 
 static void update(struct nowplaying *np)
@@ -719,8 +545,6 @@ static void update(struct nowplaying *np)
 		return;
 
 	p = select_player(np);
-	/* Players may close their stream while paused, keep following the one
-	 * we had until another one plays to the sink */
 	if (!p)
 		p = mpris_find(np->mpris, np->player);
 	if (!p) {
@@ -743,8 +567,9 @@ static void update(struct nowplaying *np)
 		 p->album ? p->album : "", p->art_url ? p->art_url : "", p->length_us);
 
 	if (!np->sent_key || strcmp(np->sent_key, key) != 0) {
+		if (!try_send_track(np, p))
+			return;
 		pw_log_info("now playing: %s - %s", p->artist ? p->artist : "?", p->title ? p->title : "?");
-		send_track(np, p);
 		free(np->sent_key);
 		np->sent_key = xstrdup(key);
 		np->sent_seek_serial = p->seek_serial;
@@ -753,7 +578,6 @@ static void update(struct nowplaying *np)
 		np->sent_seek_serial = p->seek_serial;
 	}
 
-	/* Position jumps on resume from the speakers' point of view */
 	if (p->status && (!np->sent_status || strcmp(np->sent_status, p->status) != 0)) {
 		if (strcmp(p->status, "Playing") == 0 && np->sent_status)
 			send_progress(np, p);
@@ -771,9 +595,14 @@ static const struct mpris_events mpris_events = {
 	.changed = on_mpris_changed,
 };
 
+static void on_art_ready(void *data, uint64_t count)
+{
+	update(data);
+}
+
 /* ----------------------------- Remote commands ---------------------------- */
 
-static void handle_command(struct nowplaying *np, const char *cmd)
+void nowplaying_remote_command(struct nowplaying *np, const char *cmd)
 {
 	static const struct { const char *cmd, *method; } map[] = {
 		{ "playpause", "PlayPause" },
@@ -782,9 +611,13 @@ static void handle_command(struct nowplaying *np, const char *cmd)
 		{ "stop", "Pause" },
 		{ "next", "Next" },
 		{ "prev", "Previous" },
+		{ "previous", "Previous" },
 	};
-	struct mpris_player *p = mpris_find(np->mpris, np->player);
+	struct mpris_player *p;
 
+	if (!np || !cmd)
+		return;
+	p = mpris_find(np->mpris, np->player);
 	if (!p)
 		p = select_player(np);
 	for (size_t i = 0; i < SPA_N_ELEMENTS(map); i++) {
@@ -801,63 +634,32 @@ static void handle_command(struct nowplaying *np, const char *cmd)
 	pw_log_warn("unknown remote command '%s'", cmd);
 }
 
-static void on_remote_io(void *data, int fd, uint32_t mask)
-{
-	struct nowplaying *np = data;
-	ssize_t res;
-	char *nl;
-
-	res = read(fd, np->remote_buf + np->remote_len, sizeof(np->remote_buf) - np->remote_len - 1);
-	if (res <= 0)
-		return;
-	np->remote_len += res;
-	np->remote_buf[np->remote_len] = '\0';
-
-	while ((nl = strchr(np->remote_buf, '\n'))) {
-		*nl = '\0';
-		if (*np->remote_buf)
-			handle_command(np, np->remote_buf);
-		np->remote_len -= nl + 1 - np->remote_buf;
-		memmove(np->remote_buf, nl + 1, np->remote_len + 1);
-	}
-	/* A line that long is garbage */
-	if (np->remote_len >= sizeof(np->remote_buf) - 1)
-		np->remote_len = 0;
-}
-
 /* --------------------------------- API ------------------------------------ */
 
-struct nowplaying *nowplaying_new(struct pw_core *core, struct pw_loop *loop, struct ot_client *ot,
-				  const char *metadata_fifo, const char *remote_fifo)
+struct nowplaying *nowplaying_new(struct pw_core *core, struct pw_loop *loop,
+				  struct backend *backend, const char *runtime_dir)
 {
 	struct nowplaying *np = xcalloc(1, sizeof(*np));
 
 	np->loop = loop;
-	np->ot = ot;
-	np->metadata_path = xstrdup(metadata_fifo);
-	np->metadata_fd = -1;
+	np->backend = backend;
+	np->runtime_dir = xstrdup(runtime_dir);
 
 	np->registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
 	pw_registry_add_listener(np->registry, &np->registry_listener, &registry_events, np);
 
 	np->mpris = mpris_new(loop, &mpris_events, np);
-
-	/* O_RDWR so the fifo never reports EOF when OwnTone closes its end */
-	np->remote_fd = open(remote_fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-	if (np->remote_fd >= 0)
-		np->remote_io = pw_loop_add_io(loop, np->remote_fd, SPA_IO_IN, false, on_remote_io, np);
-	else
-		pw_log_warn("can't open %s: %m, remote control from the speakers disabled", remote_fifo);
+	np->art_event = pw_loop_add_event(loop, on_art_ready, np);
 
 	pthread_mutex_init(&np->lock, NULL);
 	pthread_cond_init(&np->cond, NULL);
-	pthread_create(&np->thread, NULL, writer_thread, np);
+	pthread_create(&np->thread, NULL, art_worker, np);
 	return np;
 }
 
 void nowplaying_free(struct nowplaying *np)
 {
-	struct job *job, *next;
+	char path[PATH_MAX];
 
 	if (!np)
 		return;
@@ -867,20 +669,19 @@ void nowplaying_free(struct nowplaying *np)
 	pthread_cond_signal(&np->cond);
 	pthread_mutex_unlock(&np->lock);
 	pthread_join(np->thread, NULL);
-	for (job = np->jobs; job; job = next) {
-		next = job->next;
-		free(job->data);
-		free(job->art_url);
-		free(job->suffix);
-		free(job);
-	}
+
+	if (np->art_event)
+		pw_loop_destroy_source(np->loop, np->art_event);
+
 	pthread_mutex_destroy(&np->lock);
 	pthread_cond_destroy(&np->cond);
 
-	if (np->remote_io)
-		pw_loop_destroy_source(np->loop, np->remote_io);
-	if (np->remote_fd >= 0)
-		close(np->remote_fd);
+	for (int s = 0; s < 2; s++) {
+		snprintf(path, sizeof(path), "%s/artwork-%d-%d.img", np->runtime_dir, (int)getpid(), s);
+		unlink(path);
+	}
+	snprintf(path, sizeof(path), "%s/artwork-%d.tmp", np->runtime_dir, (int)getpid());
+	unlink(path);
 
 	mpris_free(np->mpris);
 	while (np->nodes) {
@@ -896,12 +697,13 @@ void nowplaying_free(struct nowplaying *np)
 	spa_hook_remove(&np->registry_listener);
 	pw_proxy_destroy((struct pw_proxy *)np->registry);
 
+	free(np->want_art_url);
+	free(np->cached_art_url);
+	free(np->cached_art_path);
 	free(np->player);
 	free(np->sent_key);
 	free(np->sent_status);
-	free(np->art_cache_url);
-	free(np->art_cache_item);
-	free(np->metadata_path);
+	free(np->runtime_dir);
 	free(np);
 }
 
@@ -910,7 +712,7 @@ void nowplaying_set_owner(struct nowplaying *np, struct sink *owner)
 	if (np->owner == owner)
 		return;
 	np->owner = owner;
-	np->ot_paused = false;
+	np->paused = false;
 	free(np->sent_key);
 	np->sent_key = NULL;
 	free(np->sent_status);
@@ -919,8 +721,6 @@ void nowplaying_set_owner(struct nowplaying *np, struct sink *owner)
 	if (!owner) {
 		free(np->player);
 		np->player = NULL;
-		/* Make the writer drop its fd, OwnTone closes the pipe on stop */
-		queue_simple(np, JOB_CLOSE);
 		return;
 	}
 	update(np);
@@ -935,37 +735,23 @@ bool nowplaying_tick(struct nowplaying *np, uint64_t now)
 	if (!np->owner)
 		return false;
 
-	/* Until OwnTone has opened the metadata pipe, keep knocking */
-	if (!atomic_load(&np->connected) && elapsed_ns(now, np->last_probe) > 500 * SPA_NSEC_PER_MSEC) {
-		np->last_probe = now;
-		queue_simple(np, JOB_OPEN);
-	}
-	if (atomic_exchange(&np->resync, false)) {
-		free(np->sent_key);
-		np->sent_key = NULL;
-		update(np);
-	}
-
-	/* The links to our sink settle after playback starts, and players
-	 * appear late: retry finding one */
-	if (!np->player)
+	if (!np->player || !np->sent_key)
 		update(np);
 
 	p = mpris_find(np->mpris, np->player);
-	app_paused = p && p->status && strcmp(p->status, "Playing") != 0;
+	app_paused = p && p->status && strcmp(p->status, "Paused") == 0;
 	last_audio = sink_last_audio_ns(np->owner);
 
-	if (!np->ot_paused && app_paused && elapsed_ns(now, last_audio) > PAUSE_DELAY_NS) {
-		if (ot_player_pause(np->ot) == 0) {
+	if (!np->paused && app_paused && elapsed_ns(now, last_audio) > PAUSE_DELAY_NS) {
+		if (backend_pause(np->backend) == 0) {
 			pw_log_info("application paused, pausing AirPlay");
-			np->ot_paused = true;
-			np->paused_since = now;
+			np->paused = true;
 		}
-	} else if (np->ot_paused && (elapsed_ns(now, last_audio) < RECENT_AUDIO_NS || !app_paused)) {
-		if (ot_player_play(np->ot) == 0) {
+	} else if (np->paused && (elapsed_ns(now, last_audio) < RECENT_AUDIO_NS || !app_paused)) {
+		if (backend_resume(np->backend) == 0) {
 			pw_log_info("resuming AirPlay");
-			np->ot_paused = false;
+			np->paused = false;
 		}
 	}
-	return np->ot_paused;
+	return np->paused;
 }

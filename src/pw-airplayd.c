@@ -5,10 +5,12 @@
  * counts as one), for every configured group, and for all speakers together.
  * Picking one of them as output in the desktop's sound settings is all it
  * takes: the speakers are connected when audio starts and released after
- * idle_timeout seconds of silence. The AirPlay protocol itself (HomeKit
- * pairing, encryption, PTP timing, multi-room sync) is done by a patched
- * OwnTone instance, which we feed through a pipe and control over its API.
+ * idle_timeout seconds of silence. The AirPlay 2 protocol itself (HomeKit
+ * transient/PIN pairing, ChaCha20-Poly1305 encryption, 48 kHz / 24-bit ALAC,
+ * shared PTPv2 timing, multi-room sync, and MediaRemote) is handled by
+ * cliairplay subprocesses paced from PipeWire's realtime data loop.
  */
+#include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
@@ -17,34 +19,36 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <sys/stat.h>
 
 #include <curl/curl.h>
 #include <pipewire/pipewire.h>
 #include <spa/utils/result.h>
 
 #include "util.h"
+#include "backend.h"
 #include "config.h"
 #include "engine.h"
 #include "mdns.h"
 #include "nowplaying.h"
-#include "owntone.h"
 #include "sink.h"
+#include "state.h"
 
-#define POLL_INTERVAL_MS 2000
+#define POLL_INTERVAL_MS 1500
 #define SUPERVISE_INTERVAL_MS 100
 /* A sink whose speakers disappeared is kept this long, mDNS is flaky */
 #define MISSING_GRACE_NS (60 * SPA_NSEC_PER_SEC)
+/* Wait briefly for both halves of a stereo pair to resolve before creating sink */
+#define PAIR_WAIT_NS (1500 * SPA_NSEC_PER_MSEC)
 /* Audio newer than this counts as "playing now" */
 #define RECENT_AUDIO_NS (500 * SPA_NSEC_PER_MSEC)
-/* How long OwnTone may take to start playing before we retry */
+/* How long cliairplay may take to confirm playback before we retry */
 #define START_TIMEOUT_NS (10 * SPA_NSEC_PER_SEC)
-/* Speakers dropping out before this are a failed start, not a takeover */
+/* Speakers dropping out after this much active playback count as a takeover */
 #define TAKEOVER_MIN_NS (15 * SPA_NSEC_PER_SEC)
-#define RETRY_DELAY_NS (10 * SPA_NSEC_PER_SEC)
-#define MDNS_WAIT_NS (3 * SPA_NSEC_PER_SEC)
+#define RETRY_DELAY_NS (5 * SPA_NSEC_PER_SEC)
 
 struct seen_output {
 	char *id;
@@ -54,13 +58,14 @@ struct seen_output {
 
 struct dsink {
 	struct sink *sink;
-	bool single;		/* one speaker, so its volume can be mirrored */
+	bool single;		/* one speaker or stereo pair: volume mirrored */
 	uint64_t missing_since;
 	struct dsink *next;
 };
 
 struct daemon {
 	struct config cfg;
+	struct state_store *state;
 	struct pw_main_loop *main_loop;
 	struct pw_loop *loop;
 	struct pw_context *context;
@@ -69,7 +74,7 @@ struct daemon {
 	struct pw_loop *data_loop;
 
 	struct engine *engine;
-	struct ot_client *ot;
+	struct backend *backend;
 	struct mdns *mdns;
 	struct nowplaying *np;
 
@@ -77,21 +82,18 @@ struct daemon {
 	struct spa_source *supervise_timer;
 
 	struct dsink *sinks;
-	struct ot_output *outputs;
-	int n_outputs;
-	bool api_up;
-	/* When each output id was first seen, see build_units() */
+	struct mdns_speaker *speakers;
+	int n_speakers;
 	struct seen_output *seen;
 
 	/* The sink currently playing on the speakers */
 	struct sink *owner;
 	uint64_t owner_started;
-	bool owner_confirmed;	/* OwnTone reported playback */
-	/* When OwnTone was first seen playing to our speakers */
-	uint64_t selected_since;
-	/* After a failed start, don't retry before this */
+	uint64_t active_since;
+	bool was_paused;
+	bool owner_confirmed;
+	uint64_t confirmed_since;
 	uint64_t retry_after;
-	/* Another sender took our speakers, don't fight it until we go idle */
 	bool evicted;
 };
 
@@ -103,13 +105,12 @@ static uint64_t now_ns(void)
 	return SPA_TIMESPEC_TO_NSEC(&ts);
 }
 
-static uint32_t total_latency_ms(struct daemon *d)
+static uint32_t total_latency_ms(const struct daemon *d)
 {
-	/* OwnTone schedules audio start_buffer_ms after reading it, and keeps
-	 * pipe_start_buffer_ms in its input buffer (see the OwnTone patch).
-	 * The rest is our own ring and the pipe. */
-	int ms = d->cfg.start_buffer_ms + d->cfg.pipe_start_buffer_ms +
-		 (int)engine_target_level_ms() + 10 + d->cfg.latency_offset_ms;
+	/* start_buffer_ms is the receiver RTP->PTP playback lead anchored to
+	 * engine start; engine_target_level_ms() is our ring + pacer quantum. */
+	int ms = d->cfg.start_buffer_ms + (int)engine_target_level_ms(d->engine) +
+		 d->cfg.latency_offset_ms;
 	return ms > 0 ? (uint32_t)ms : 0;
 }
 
@@ -128,11 +129,11 @@ static uint64_t output_first_seen(struct daemon *d, const char *id)
 	return s->since;
 }
 
-static struct ot_output *find_output(struct daemon *d, const char *id)
+static const struct mdns_speaker *find_speaker(const struct daemon *d, const char *id)
 {
-	for (int i = 0; i < d->n_outputs; i++)
-		if (strcmp(d->outputs[i].id, id) == 0)
-			return &d->outputs[i];
+	for (int i = 0; i < d->n_speakers; i++)
+		if (strcasecmp(d->speakers[i].id, id) == 0)
+			return &d->speakers[i];
 	return NULL;
 }
 
@@ -142,6 +143,18 @@ static struct dsink *find_sink(struct daemon *d, const char *key)
 		if (strcmp(sink_key(ds->sink), key) == 0)
 			return ds;
 	return NULL;
+}
+
+static const char *channel_tag(enum speaker_channel ch)
+{
+	switch (ch) {
+	case SPEAKER_CHANNEL_LEFT:
+		return " [L]";
+	case SPEAKER_CHANNEL_RIGHT:
+		return " [R]";
+	default:
+		return "";
+	}
 }
 
 /* ------------------------------ Speakers --------------------------------- */
@@ -154,13 +167,10 @@ static void on_sink_volume(void *data, struct sink *sink, int pct)
 
 	ids = sink_outputs(sink, &n);
 	for (int i = 0; i < n; i++) {
-		if (ot_set_volume(d->ot, ids[i], pct) < 0)
-			pw_log_warn("could not set volume of output %s", ids[i]);
-		else {
-			struct ot_output *o = find_output(d, ids[i]);
-			if (o)
-				o->volume = pct;
-		}
+		const struct mdns_speaker *sp = find_speaker(d, ids[i]);
+
+		state_set_volume(d->state, ids[i], sp ? sp->name : NULL, pct);
+		backend_set_volume(d->backend, ids[i], pct);
 	}
 	pw_log_info("'%s': volume %d%%", sink_description(sink), pct);
 }
@@ -169,67 +179,169 @@ static const struct sink_events sink_events = {
 	.volume_changed = on_sink_volume,
 };
 
+static void on_remote_command(void *data, const char *cmd)
+{
+	struct daemon *d = data;
+
+	if (d->np)
+		nowplaying_remote_command(d->np, cmd);
+}
+
+static void on_device_volume(void *data, const char *speaker_id, int pct)
+{
+	struct daemon *d = data;
+	const struct mdns_speaker *sp = find_speaker(d, speaker_id);
+
+	state_set_volume(d->state, speaker_id, sp ? sp->name : NULL, pct);
+	for (struct dsink *ds = d->sinks; ds; ds = ds->next) {
+		int n = 0;
+		char **ids;
+		bool match = false;
+
+		if (!ds->single)
+			continue;
+		ids = sink_outputs(ds->sink, &n);
+		for (int i = 0; i < n; i++)
+			if (strcasecmp(ids[i], speaker_id) == 0)
+				match = true;
+		if (!match)
+			continue;
+		for (int i = 0; i < n; i++) {
+			const struct mdns_speaker *m = find_speaker(d, ids[i]);
+			state_set_volume(d->state, ids[i], m ? m->name : NULL, pct);
+		}
+		sink_set_device_volume(ds->sink, pct);
+	}
+}
+
+static const struct backend_events backend_events = {
+	.remote_command = on_remote_command,
+	.device_volume = on_device_volume,
+};
+
 static void release_speakers(struct daemon *d, const char *why)
 {
-	if (!d->owner && !engine_running(d->engine))
+	if (!d->owner && !backend_is_active(d->backend) && !engine_running(d->engine))
 		return;
 
 	pw_log_info("releasing speakers (%s)", why);
-	engine_stop(d->engine);
-	/* Closing the pipe already makes OwnTone stop, this is for good measure */
-	ot_player_stop(d->ot);
-	ot_set_outputs(d->ot, NULL, 0);
+	engine_set_owner(d->engine, NULL);
+	backend_stop(d->backend);
 	d->owner = NULL;
 	if (d->np)
 		nowplaying_set_owner(d->np, NULL);
+	d->was_paused = false;
 	d->owner_confirmed = false;
-	d->selected_since = 0;
+	d->confirmed_since = 0;
+}
+
+static void assign_channels(const struct daemon *d, struct backend_target *targets, int n_targets)
+{
+	for (int i = 0; i < n_targets; i++)
+		targets[i].channel = SPEAKER_CHANNEL_STEREO;
+
+	if (!d->cfg.stereo_pair_split)
+		return;
+
+	for (int i = 0; i < n_targets; i++) {
+		const struct mdns_speaker *si = targets[i].speaker;
+
+		if (targets[i].channel != SPEAKER_CHANNEL_STEREO)
+			continue;
+		if (si->pair_id) {
+			int partner = -1;
+
+			for (int j = i + 1; j < n_targets; j++) {
+				const struct mdns_speaker *sj = targets[j].speaker;
+
+				if (sj->pair_id && strcmp(si->pair_id, sj->pair_id) == 0) {
+					partner = j;
+					break;
+				}
+			}
+			if (partner >= 0) {
+				enum speaker_channel ci, cj;
+
+				if (config_detect_pair_channels(&d->cfg,
+								si->name, si->id,
+								targets[partner].speaker->name,
+								targets[partner].speaker->id,
+								&ci, &cj)) {
+					targets[i].channel = ci;
+					targets[partner].channel = cj;
+				}
+				continue;
+			}
+		}
+		targets[i].channel = config_explicit_channel(&d->cfg, si->name, si->id);
+	}
 }
 
 static int claim_speakers(struct daemon *d, struct sink *sink)
 {
+	struct backend_target targets[ENGINE_MAX_STREAMS];
+	int n_ids, n_targets = 0, vol, res;
 	char **ids;
-	int n, res;
 
-	ids = sink_outputs(sink, &n);
-	if (n == 0)
+	ids = sink_outputs(sink, &n_ids);
+	vol = sink_volume_pct(sink);
+
+	for (int i = 0; i < n_ids && n_targets < ENGINE_MAX_STREAMS; i++) {
+		const struct mdns_speaker *sp = find_speaker(d, ids[i]);
+		const struct state_device *sd;
+
+		if (!sp)
+			continue;
+		sd = state_get(d->state, sp->id);
+		memset(&targets[n_targets], 0, sizeof(targets[n_targets]));
+		targets[n_targets].speaker = sp;
+		targets[n_targets].volume = vol;
+		targets[n_targets].auth = sd ? sd->auth : NULL;
+		targets[n_targets].password = sd ? sd->password : NULL;
+		n_targets++;
+	}
+	if (n_targets == 0)
 		return -ENODEV;
 
-	/* Outputs must be selected before audio arrives, OwnTone starts
-	 * playback (to the selected outputs) as soon as the pipe has data */
-	if ((res = ot_set_outputs(d->ot, ids, n)) < 0) {
-		pw_log_warn("could not select outputs for '%s'", sink_description(sink));
-		return res;
-	}
-	for (int i = 0; i < n; i++)
-		ot_set_volume(d->ot, ids[i], sink_volume_pct(sink));
+	assign_channels(d, targets, n_targets);
 
+	/* Stop any prior session before binding engine owner so engine_stop()
+	 * does not clear the newly assigned sink owner on direct sink switch. */
+	backend_stop(d->backend);
 	engine_set_owner(d->engine, sink);
-	if (!engine_running(d->engine)) {
-		if ((res = engine_start(d->engine)) < 0) {
-			pw_log_warn("could not open %s: %s", d->cfg.fifo_path, spa_strerror(res));
-			engine_set_owner(d->engine, NULL);
-			return res;
-		}
-	}
-
-	if (d->owner != sink) {
-		char via[256] = "";
-
-		for (int i = 0; i < n; i++) {
-			struct ot_output *o = find_output(d, ids[i]);
-			snprintf(via + strlen(via), sizeof(via) - strlen(via), "%s%s",
-				 i ? ", " : "", o ? o->name : ids[i]);
-		}
-		pw_log_info("playing '%s' on AirPlay via %s (latency %u ms)", sink_description(sink),
-			    via, total_latency_ms(d));
-	}
-	d->owner = sink;
 	if (d->np)
 		nowplaying_set_owner(d->np, sink);
+
+	if ((res = backend_start(d->backend, targets, n_targets)) < 0) {
+		pw_log_warn("could not start cliairplay for '%s': %s",
+			    sink_description(sink), spa_strerror(res));
+		engine_set_owner(d->engine, NULL);
+		if (d->np)
+			nowplaying_set_owner(d->np, NULL);
+		return res;
+	}
+
+	{
+		char via[384] = "";
+
+		for (int i = 0; i < n_targets; i++) {
+			size_t cur = strlen(via);
+			snprintf(via + cur, sizeof(via) - cur, "%s%s%s",
+				 i ? ", " : "",
+				 targets[i].speaker->name,
+				 channel_tag(targets[i].channel));
+		}
+		pw_log_info("playing '%s' on AirPlay via %s (%d Hz / %d-bit, latency %u ms)",
+			    sink_description(sink), via,
+			    d->cfg.sample_rate, d->cfg.bit_depth, total_latency_ms(d));
+	}
+
+	d->owner = sink;
 	d->owner_started = now_ns();
+	d->active_since = d->owner_started;
+	d->was_paused = false;
 	d->owner_confirmed = false;
-	d->selected_since = 0;
+	d->confirmed_since = 0;
 	return 0;
 }
 
@@ -249,90 +361,93 @@ static void target_add_id(struct target *t, const char *id)
 	t->ids[t->n_ids++] = (char *)id;
 }
 
-/* A speaker as the user sees it: one device, or a stereo pair. A pair's
- * leader doesn't relay a third-party sender's stream to its partner, so like
- * Apple senders we stream to both, each plays its own channel (in sync via
- * PTP). The leader comes first, its volume is the one mirrored. */
 #define UNIT_MAX_MEMBERS 8
 struct unit {
 	char key[160];
 	char description[256];
 	const char *ids[UNIT_MAX_MEMBERS];
 	int n_ids;
+	bool is_pair;
 	bool computer;
 };
 
-static int build_units(struct daemon *d, struct unit **units, int *output_unit)
+static int build_units(struct daemon *d, struct unit **units, int *speaker_unit)
 {
-	struct unit *u = xcalloc(d->n_outputs ? d->n_outputs : 1, sizeof(*u));
-	int n = 0;
+	struct unit *raw = xcalloc(d->n_speakers ? d->n_speakers : 1, sizeof(*raw));
+	struct unit *u = xcalloc(d->n_speakers ? d->n_speakers : 1, sizeof(*u));
+	int *raw_to_final = xcalloc(d->n_speakers ? d->n_speakers : 1, sizeof(int));
+	int n_raw = 0, n = 0;
+	uint64_t now = now_ns();
 
-	for (int i = 0; i < d->n_outputs; i++) {
-		struct ot_output *o = &d->outputs[i];
-		struct mdns_info info;
-		const char *description;
+	for (int i = 0; i < d->n_speakers; i++) {
+		const struct mdns_speaker *sp = &d->speakers[i];
+		/* Only use gpn (group) as sink name for tsid stereo pairs; Apple TV
+		 * Home Theater advertises gpn without tsid and must keep its own name. */
+		const char *description = (sp->pair_id && sp->group) ? sp->group : sp->name;
 		char key[160];
 		int j;
 
-		output_unit[i] = -1;
-		if (strncmp(o->type, "AirPlay", 7) != 0)
+		speaker_unit[i] = -1;
+		if (config_is_hidden(&d->cfg, sp->name) || config_is_hidden(&d->cfg, description))
 			continue;
 
-		/* Wait a little to know whether it's part of a pair, otherwise
-		 * both halves would briefly show up as separate speakers. If
-		 * mDNS never tells, it's taken as a speaker on its own. */
-		if (!mdns_lookup(d->mdns, o->name, &info) && d->mdns) {
-			uint64_t since = output_first_seen(d, o->id);
-
-			if (elapsed_ns(now_ns(), since) < MDNS_WAIT_NS)
-				continue;
-		}
-		description = info.group ? info.group : o->name;
-		if (config_is_hidden(&d->cfg, o->name) || config_is_hidden(&d->cfg, description)) {
-			mdns_info_clear(&info);
-			continue;
-		}
-
-		/* The key must not depend on which device leads the pair, so the
-		 * sink stays the same (and selected) when leadership changes */
-		if (info.pair_id)
-			snprintf(key, sizeof(key), "pair-%s", info.pair_id);
+		if (sp->pair_id)
+			snprintf(key, sizeof(key), "pair-%s", sp->pair_id);
 		else
-			snprintf(key, sizeof(key), "%s", o->id);
+			snprintf(key, sizeof(key), "%s", sp->id);
 
-		for (j = 0; j < n; j++)
-			if (strcmp(u[j].key, key) == 0)
+		for (j = 0; j < n_raw; j++)
+			if (strcmp(raw[j].key, key) == 0)
 				break;
-		if (j == n) {
-			snprintf(u[j].key, sizeof(u[j].key), "%s", key);
-			snprintf(u[j].description, sizeof(u[j].description), "%s", description);
-			u[j].computer = info.computer;
-			n++;
+		if (j == n_raw) {
+			snprintf(raw[j].key, sizeof(raw[j].key), "%s", key);
+			snprintf(raw[j].description, sizeof(raw[j].description), "%s", description);
+			raw[j].is_pair = sp->pair_id != NULL;
+			raw[j].computer = sp->computer;
+			n_raw++;
+		} else if (sp->leader && !(sp->pair_id && sp->group)) {
+			snprintf(raw[j].description, sizeof(raw[j].description), "%s", description);
 		}
-		if (u[j].n_ids < UNIT_MAX_MEMBERS) {
-			if (info.leader) {
-				memmove(&u[j].ids[1], &u[j].ids[0], sizeof(char *) * u[j].n_ids);
-				u[j].ids[0] = o->id;
+		if (raw[j].n_ids < UNIT_MAX_MEMBERS) {
+			if (sp->leader) {
+				memmove(&raw[j].ids[1], &raw[j].ids[0], sizeof(char *) * raw[j].n_ids);
+				raw[j].ids[0] = sp->id;
 			} else {
-				u[j].ids[u[j].n_ids] = o->id;
+				raw[j].ids[raw[j].n_ids] = sp->id;
 			}
-			u[j].n_ids++;
+			raw[j].n_ids++;
 		}
-		output_unit[i] = j;
-		mdns_info_clear(&info);
+		speaker_unit[i] = j;
 	}
+
+	for (int j = 0; j < n_raw; j++) {
+		uint64_t since = output_first_seen(d, raw[j].key);
+
+		if (raw[j].is_pair && raw[j].n_ids < 2 && elapsed_ns(now, since) < PAIR_WAIT_NS) {
+			raw_to_final[j] = -1;
+			continue;
+		}
+		raw_to_final[j] = n;
+		u[n++] = raw[j];
+	}
+	for (int i = 0; i < d->n_speakers; i++)
+		if (speaker_unit[i] >= 0)
+			speaker_unit[i] = raw_to_final[speaker_unit[i]];
+
+	free(raw);
+	free(raw_to_final);
 	*units = u;
 	return n;
 }
 
 static int build_targets(struct daemon *d, struct target **targets)
 {
-	int *output_unit = xcalloc(d->n_outputs ? d->n_outputs : 1, sizeof(int));
+	int *speaker_unit = xcalloc(d->n_speakers ? d->n_speakers : 1, sizeof(int));
 	struct target *t;
 	struct unit *u;
 	int n_units, n_groups = 0, n = 0, n_all = 0;
 
-	n_units = build_units(d, &u, output_unit);
+	n_units = build_units(d, &u, speaker_unit);
 	for (struct group_cfg *g = d->cfg.groups; g; g = g->next)
 		n_groups++;
 	t = xcalloc(n_units + n_groups + 1, sizeof(*t));
@@ -344,32 +459,30 @@ static int build_targets(struct daemon *d, struct target **targets)
 		for (int k = 0; k < u[i].n_ids; k++)
 			target_add_id(&t[n], u[i].ids[k]);
 		n++;
-		/* Playing on someone's laptop is never what "all speakers" means */
 		if (!u[i].computer)
 			n_all++;
 	}
 
 	for (struct group_cfg *g = d->cfg.groups; g; g = g->next) {
 		struct target grp = { 0 };
-		bool used[n_units ? n_units : 1];
+		bool *used = xcalloc(n_units ? n_units : 1, sizeof(bool));
 
-		memset(used, 0, sizeof(used));
-		/* Members are speaker (pair) names, or a device's own name */
 		for (int m = 0; m < g->n_members; m++) {
 			int found = -1;
 
 			for (int i = 0; i < n_units && found < 0; i++)
 				if (strcasecmp(g->members[m], u[i].description) == 0)
 					found = i;
-			for (int i = 0; i < d->n_outputs && found < 0; i++)
-				if (output_unit[i] >= 0 && strcasecmp(g->members[m], d->outputs[i].name) == 0)
-					found = output_unit[i];
+			for (int i = 0; i < d->n_speakers && found < 0; i++)
+				if (speaker_unit[i] >= 0 && strcasecmp(g->members[m], d->speakers[i].name) == 0)
+					found = speaker_unit[i];
 			if (found >= 0 && !used[found]) {
 				used[found] = true;
 				for (int k = 0; k < u[found].n_ids; k++)
 					target_add_id(&grp, u[found].ids[k]);
 			}
 		}
+		free(used);
 		if (grp.n_ids == 0)
 			continue;
 		snprintf(grp.key, sizeof(grp.key), "group-%s", g->name);
@@ -389,7 +502,7 @@ static int build_targets(struct daemon *d, struct target **targets)
 	}
 
 	free(u);
-	free(output_unit);
+	free(speaker_unit);
 	*targets = t;
 	return n;
 }
@@ -438,7 +551,10 @@ static void reconcile_sinks(struct daemon *d)
 		ds = find_sink(d, t->key);
 		if (!ds) {
 			struct sink *s = sink_new(d->core, d->data_loop, d->engine, t->key,
-						  t->description, total_latency_ms(d),
+						  t->description,
+						  (uint32_t)d->cfg.sample_rate,
+						  (uint32_t)d->cfg.bit_depth,
+						  total_latency_ms(d),
 						  &sink_events, d);
 			if (!s)
 				continue;
@@ -449,24 +565,21 @@ static void reconcile_sinks(struct daemon *d)
 			d->sinks = ds;
 			pw_log_info("new sink '%s' (%d device%s)", t->description, t->n_ids,
 				    t->n_ids > 1 ? "s" : "");
+			if (!t->single)
+				sink_set_device_volume(ds->sink, STATE_DEFAULT_VOLUME);
 		}
 		ds->missing_since = 0;
 		sink_set_description(ds->sink, t->description);
 		if (!same_outputs(ds->sink, t->ids, t->n_ids)) {
 			sink_set_outputs(ds->sink, t->ids, t->n_ids);
 			if (d->owner == ds->sink) {
-				pw_log_info("'%s': speakers changed, switching", t->description);
-				ot_set_outputs(d->ot, t->ids, t->n_ids);
+				pw_log_info("'%s': speakers changed, restarting session", t->description);
+				claim_speakers(d, ds->sink);
 			}
 		}
 
-		/* Mirror the speaker's own volume, which can change from its
-		 * buttons, Siri or another sender */
-		if (ds->single) {
-			struct ot_output *o = find_output(d, t->ids[0]);
-			if (o)
-				sink_set_device_volume(ds->sink, o->volume);
-		}
+		if (ds->single && t->n_ids > 0)
+			sink_set_device_volume(ds->sink, state_get_volume(d->state, t->ids[0]));
 	}
 
 	for (ds = d->sinks; ds; ds = next) {
@@ -491,58 +604,14 @@ static void reconcile_sinks(struct daemon *d)
 static void on_poll(void *data, uint64_t expirations)
 {
 	struct daemon *d = data;
-	struct ot_output *outputs;
+	struct mdns_speaker *speakers = NULL;
 	int n;
 
-	if (ot_get_outputs(d->ot, &outputs, &n) < 0) {
-		if (d->api_up)
-			pw_log_warn("AirPlay engine not reachable, waiting for it");
-		d->api_up = false;
-		return;
-	}
-	if (!d->api_up)
-		pw_log_info("connected to AirPlay engine");
-	d->api_up = true;
-
-	ot_free_outputs(d->outputs, d->n_outputs);
-	d->outputs = outputs;
-	d->n_outputs = n;
+	n = mdns_get_speakers(d->mdns, &speakers);
+	mdns_free_speakers(d->speakers, d->n_speakers);
+	d->speakers = speakers;
+	d->n_speakers = n;
 	reconcile_sinks(d);
-
-	if (d->owner) {
-		char state[16];
-		bool any_selected = false;
-		char **ids;
-		int n_ids;
-
-		if (ot_get_player_state(d->ot, state, sizeof(state)) == 0 && strcmp(state, "play") == 0)
-			d->owner_confirmed = true;
-
-		ids = sink_outputs(d->owner, &n_ids);
-		for (int i = 0; i < n_ids; i++) {
-			struct ot_output *o = find_output(d, ids[i]);
-			any_selected |= o && o->selected;
-		}
-		if (any_selected && d->owner_confirmed && d->selected_since == 0)
-			d->selected_since = now_ns();
-
-		/* OwnTone deselects speakers that fail to start, and those another
-		 * sender (e.g. an iPhone) takes over. Once we have been playing
-		 * for a while it can only be the latter, and like macOS we let it
-		 * have them. */
-		if (d->owner_confirmed && !any_selected) {
-			if (d->selected_since && elapsed_ns(now_ns(), d->selected_since) > TAKEOVER_MIN_NS) {
-				pw_log_info("speakers taken over by another AirPlay sender");
-				release_speakers(d, "taken over");
-				d->evicted = true;
-			} else {
-				pw_log_warn("'%s' failed to start, retrying shortly (see engine log)",
-					    sink_description(d->owner));
-				release_speakers(d, "start failed");
-				d->retry_after = now_ns() + RETRY_DELAY_NS;
-			}
-		}
-	}
 }
 
 /* ------------------------------ Supervisor ------------------------------- */
@@ -555,10 +624,8 @@ static void on_supervise(void *data, uint64_t expirations)
 	uint64_t newest = 0;
 	struct engine_stats stats;
 
-	if (!d->api_up)
-		return;
+	backend_tick(d->backend, now);
 
-	/* The sink with the most recent audio */
 	for (struct dsink *ds = d->sinks; ds; ds = ds->next) {
 		uint64_t last = sink_last_audio_ns(ds->sink);
 
@@ -570,53 +637,197 @@ static void on_supervise(void *data, uint64_t expirations)
 	if (playing && elapsed_ns(now, newest) > RECENT_AUDIO_NS)
 		playing = NULL;
 
-	engine_get_stats(d->engine, &stats);
-	if (stats.broken) {
-		/* OwnTone restarted or closed the pipe, reopen it */
-		pw_log_warn("AirPlay engine closed the pipe, restarting stream");
-		engine_stop(d->engine);
-		if (d->owner)
-			claim_speakers(d, d->owner);
-		return;
-	}
-
 	if (d->owner) {
 		uint64_t last = sink_last_audio_ns(d->owner);
 
-		/* Paused by the app: keep the speakers (shown as paused, and
-		 * resumable from them) for longer */
-		if (d->np && nowplaying_tick(d->np, now))
+		if (backend_is_confirmed(d->backend) && !d->owner_confirmed) {
+			d->owner_confirmed = true;
+			d->confirmed_since = now;
+		}
+
+		engine_get_stats(d->engine, &stats);
+		if (backend_has_failed(d->backend) || stats.broken) {
+			if (d->owner_confirmed && d->confirmed_since &&
+			    elapsed_ns(now, d->confirmed_since) > TAKEOVER_MIN_NS) {
+				pw_log_info("speakers taken over by another AirPlay sender");
+				release_speakers(d, "taken over");
+				d->evicted = true;
+			} else {
+				pw_log_warn("'%s' stream ended early, retrying shortly",
+					    sink_description(d->owner));
+				release_speakers(d, "stream failed");
+				d->retry_after = now + RETRY_DELAY_NS;
+			}
+			return;
+		}
+
+		bool paused = d->np && nowplaying_tick(d->np, now);
+		uint64_t effective_last;
+
+		if (d->was_paused && !paused)
+			d->active_since = now;
+		d->was_paused = paused;
+		if (paused)
 			idle_ns = (uint64_t)d->cfg.pause_timeout_s * SPA_NSEC_PER_SEC;
 
-		if (elapsed_ns(now, last) > idle_ns) {
+		effective_last = SPA_MAX(last, d->active_since);
+		if (elapsed_ns(now, effective_last) > idle_ns) {
 			release_speakers(d, "idle");
 			return;
 		}
-		/* Switching outputs: another sink plays while ours is quiet */
 		if (playing && playing != d->owner && elapsed_ns(now, last) > RECENT_AUDIO_NS) {
 			claim_speakers(d, playing);
 			return;
 		}
-		/* OwnTone never started playing, e.g. speaker unreachable */
 		if (!d->owner_confirmed && elapsed_ns(now, d->owner_started) > START_TIMEOUT_NS) {
 			struct sink *s = d->owner;
 
-			pw_log_warn("'%s' did not start, retrying", sink_description(s));
+			pw_log_warn("'%s' did not confirm start in time, retrying", sink_description(s));
 			release_speakers(d, "start timeout");
-			claim_speakers(d, s);
+			if (claim_speakers(d, s) < 0)
+				d->retry_after = now + RETRY_DELAY_NS;
 		}
 		return;
 	}
 
 	if (d->evicted) {
-		/* Only claim again after we went quiet, i.e. on new playback */
 		if (!playing)
 			d->evicted = false;
 		return;
 	}
 
-	if (playing && now >= d->retry_after)
-		claim_speakers(d, playing);
+	if (playing && now >= d->retry_after) {
+		if (claim_speakers(d, playing) < 0)
+			d->retry_after = now + RETRY_DELAY_NS;
+	}
+}
+
+/* ------------------------------ CLI Helpers ------------------------------ */
+
+static int mkdir_p_0700(const char *dir)
+{
+	char tmp[PATH_MAX];
+	size_t len;
+
+	snprintf(tmp, sizeof(tmp), "%s", dir);
+	len = strlen(tmp);
+	if (len == 0)
+		return -EINVAL;
+	if (tmp[len - 1] == '/')
+		tmp[len - 1] = '\0';
+
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			if (mkdir(tmp, 0700) < 0 && errno != EEXIST)
+				return -errno;
+			*p = '/';
+		}
+	}
+	if (mkdir(tmp, 0700) < 0 && errno != EEXIST)
+		return -errno;
+	if (chmod(tmp, 0700) < 0)
+		return -errno;
+	return 0;
+}
+
+static int prepare_dirs(const struct config *cfg)
+{
+	int res;
+
+	if ((res = mkdir_p_0700(cfg->data_dir)) < 0)
+		return res;
+	if ((res = mkdir_p_0700(cfg->runtime_dir)) < 0)
+		return res;
+	return 0;
+}
+
+static int cmd_list(const struct config *cfg)
+{
+	struct state_store *st = state_load(cfg->state_path);
+	struct mdns *m = mdns_new();
+	struct mdns_speaker *speakers = NULL;
+	int n;
+
+	if (!getenv("PW_AIRPLAY_TEST_SPEAKERS"))
+		usleep(2200000);
+	n = mdns_get_speakers(m, &speakers);
+	if (n == 0) {
+		printf("No AirPlay 2 speakers discovered.\n");
+	} else {
+		printf("%-16s %-20s %-21s %-18s %-16s %s\n",
+		       "ID", "NAME", "ADDRESS", "MODEL", "GROUP/PAIR", "AUTH");
+		for (int i = 0; i < n; i++) {
+			const struct mdns_speaker *sp = &speakers[i];
+			const struct state_device *sd = state_get(st, sp->id);
+			char addr[40], grp[48];
+			const char *auth = (sd && sd->auth) ? "paired" :
+					   (sp->requires_pin ? "pin-required" : "transient");
+
+			snprintf(addr, sizeof(addr), "%s:%u", sp->address, (unsigned)sp->port);
+			snprintf(grp, sizeof(grp), "%s%s",
+				 sp->group ? sp->group : "-",
+				 sp->pair_id ? " (pair)" : "");
+			printf("%-16s %-20s %-21s %-18s %-16s %s\n",
+			       sp->id, sp->name, addr,
+			       sp->model ? sp->model : "-", grp, auth);
+		}
+	}
+	mdns_free_speakers(speakers, n);
+	mdns_free(m);
+	state_free(st);
+	return 0;
+}
+
+static int cmd_pair(const struct config *cfg, const char *target)
+{
+	struct state_store *st = state_load(cfg->state_path);
+	struct mdns *m = mdns_new();
+	struct mdns_speaker *speakers = NULL;
+	struct mdns_speaker direct = { 0 };
+	const struct mdns_speaker *found = NULL;
+	int n = 0, res;
+	int tries = getenv("PW_AIRPLAY_TEST_SPEAKERS") ? 1 : 30;
+
+	for (int t = 0; t < tries && !found; t++) {
+		if (t > 0)
+			usleep(100000);
+		mdns_free_speakers(speakers, n);
+		n = mdns_get_speakers(m, &speakers);
+		for (int i = 0; i < n; i++) {
+			if (strcasecmp(speakers[i].name, target) == 0 ||
+			    strcasecmp(speakers[i].id, target) == 0 ||
+			    strcmp(speakers[i].address, target) == 0) {
+				found = &speakers[i];
+				break;
+			}
+		}
+	}
+
+	if (!found) {
+		struct in_addr in4;
+
+		if (inet_pton(AF_INET, target, &in4) == 1) {
+			direct.id = (char *)target;
+			direct.name = (char *)target;
+			direct.address = (char *)target;
+			direct.port = 7000;
+			found = &direct;
+		} else {
+			fprintf(stderr, "Speaker '%s' not found via mDNS (try IPv4 address directly).\n",
+				target);
+			mdns_free_speakers(speakers, n);
+			mdns_free(m);
+			state_free(st);
+			return 1;
+		}
+	}
+
+	res = backend_pair_interactive(cfg, st, found);
+	mdns_free_speakers(speakers, n);
+	mdns_free(m);
+	state_free(st);
+	return res < 0 ? 1 : 0;
 }
 
 /* -------------------------------- Main ----------------------------------- */
@@ -662,39 +873,13 @@ static char *default_config_path(void)
 	return xstrdup(buf);
 }
 
-/* The engine's state directories and the pipe it reads from */
-static int prepare_data_dir(const struct config *cfg)
-{
-	static const char *subdirs[] = { "", "/pipes", "/cache", "/log", "/control" };
-	const char *fifos[] = { cfg->fifo_path, cfg->metadata_fifo_path, cfg->remote_fifo_path };
-	char path[PATH_MAX];
-	struct stat st;
-
-	for (size_t i = 0; i < SPA_N_ELEMENTS(subdirs); i++) {
-		snprintf(path, sizeof(path), "%s%s", cfg->data_dir, subdirs[i]);
-		if (mkdir(path, 0700) < 0 && errno != EEXIST)
-			return -errno;
-		/* Only the engine and us may touch the pipes */
-		if (chmod(path, 0700) < 0)
-			return -errno;
-	}
-	for (size_t i = 0; i < SPA_N_ELEMENTS(fifos); i++) {
-		if (stat(fifos[i], &st) == 0 && !S_ISFIFO(st.st_mode))
-			return -EEXIST;
-		if (mkfifo(fifos[i], 0600) < 0 && errno != EEXIST)
-			return -errno;
-		if (chmod(fifos[i], 0600) < 0)
-			return -errno;
-	}
-	return 0;
-}
-
 static void usage(const char *name)
 {
 	printf("Usage: %s [options]\n"
-	       "  -c, --config PATH          configuration file (default ~/.config/pw-airplay/pw-airplay.conf)\n"
-	       "      --write-engine-conf P  write the AirPlay engine (OwnTone) config to P and exit\n"
-	       "      --print-latency        print the latency reported to PipeWire and exit\n"
+	       "  -c, --config PATH     configuration file (default ~/.config/pw-airplay/pw-airplay.conf)\n"
+	       "      --list            discover AirPlay 2 speakers and print pairing status\n"
+	       "      --pair TARGET     run interactive HomeKit PIN pairing with speaker name/id/IP\n"
+	       "      --print-latency   print the latency reported to PipeWire and exit\n"
 	       "  -h, --help\n", name);
 }
 
@@ -702,14 +887,16 @@ int main(int argc, char *argv[])
 {
 	static const struct option long_options[] = {
 		{ "config", required_argument, NULL, 'c' },
-		{ "write-engine-conf", required_argument, NULL, 'w' },
+		{ "list", no_argument, NULL, 'L' },
+		{ "pair", required_argument, NULL, 'P' },
 		{ "print-latency", no_argument, NULL, 'l' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
 	struct daemon d = { 0 };
-	char *config_path = NULL, *engine_conf = NULL;
-	bool print_latency = false;
+	char *config_path = NULL;
+	const char *pair_target = NULL;
+	bool print_latency = false, list_only = false;
 	int c, res;
 
 	while ((c = getopt_long(argc, argv, "c:h", long_options, NULL)) != -1) {
@@ -718,8 +905,11 @@ int main(int argc, char *argv[])
 			free(config_path);
 			config_path = xstrdup(optarg);
 			break;
-		case 'w':
-			engine_conf = optarg;
+		case 'L':
+			list_only = true;
+			break;
+		case 'P':
+			pair_target = optarg;
 			break;
 		case 'l':
 			print_latency = true;
@@ -751,31 +941,37 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 
-	/* Done by the engine's service through --write-engine-conf, and again
-	 * here since we may start first */
-	if ((res = prepare_data_dir(&d.cfg)) < 0) {
-		fprintf(stderr, "can't prepare %s: %s\n", d.cfg.data_dir, strerror(-res));
+	if ((res = prepare_dirs(&d.cfg)) < 0) {
+		fprintf(stderr, "can't prepare %s / %s: %s\n",
+			d.cfg.data_dir, d.cfg.runtime_dir, strerror(-res));
 		config_free(&d.cfg);
 		return 1;
 	}
-	if (engine_conf) {
-		if ((res = config_write_owntone_conf(&d.cfg, engine_conf)) < 0)
-			fprintf(stderr, "can't write %s: %s\n", engine_conf, strerror(-res));
-		config_free(&d.cfg);
-		return res < 0 ? 1 : 0;
-	}
 
 	signal(SIGPIPE, SIG_IGN);
-	curl_global_init(CURL_GLOBAL_DEFAULT);
 	pw_init(&argc, &argv);
+
+	if (list_only) {
+		res = cmd_list(&d.cfg);
+		config_free(&d.cfg);
+		pw_deinit();
+		return res;
+	}
+	if (pair_target) {
+		res = cmd_pair(&d.cfg, pair_target);
+		config_free(&d.cfg);
+		pw_deinit();
+		return res;
+	}
+
+	curl_global_init(CURL_GLOBAL_DEFAULT);
+	d.state = state_load(d.cfg.state_path);
 
 	d.main_loop = pw_main_loop_new(NULL);
 	d.loop = pw_main_loop_get_loop(d.main_loop);
 	pw_loop_add_signal(d.loop, SIGINT, on_signal, &d);
 	pw_loop_add_signal(d.loop, SIGTERM, on_signal, &d);
 
-	/* One data loop, so the sinks' process callbacks, their driver timers
-	 * and the pacer all run on the same realtime thread */
 	d.context = pw_context_new(d.loop,
 				   pw_properties_new("context.num-data-loops", "1",
 						     PW_KEY_APP_NAME, "pw-airplay",
@@ -794,11 +990,11 @@ int main(int argc, char *argv[])
 	}
 	pw_core_add_listener(d.core, &d.core_listener, &core_events, &d);
 
-	d.engine = engine_new(d.data_loop, d.cfg.fifo_path);
-	d.ot = ot_client_new(d.cfg.api_port);
+	d.engine = engine_new(d.data_loop, (uint32_t)d.cfg.sample_rate, (uint32_t)d.cfg.bit_depth);
+	d.backend = backend_new(d.loop, &d.cfg, d.engine, d.state->dacp_id, &backend_events, &d);
 	d.mdns = mdns_new();
 	if (d.cfg.now_playing)
-		d.np = nowplaying_new(d.core, d.loop, d.ot, d.cfg.metadata_fifo_path, d.cfg.remote_fifo_path);
+		d.np = nowplaying_new(d.core, d.loop, d.backend, d.cfg.runtime_dir);
 
 	d.poll_timer = pw_loop_add_timer(d.loop, on_poll, &d);
 	d.supervise_timer = pw_loop_add_timer(d.loop, on_supervise, &d);
@@ -806,7 +1002,8 @@ int main(int argc, char *argv[])
 	start_timer(&d, d.supervise_timer, SUPERVISE_INTERVAL_MS);
 	on_poll(&d, 1);
 
-	pw_log_info("pw-airplay running, reported latency %u ms", total_latency_ms(&d));
+	pw_log_info("pw-airplay running (%d Hz / %d-bit, reported latency %u ms)",
+		    d.cfg.sample_rate, d.cfg.bit_depth, total_latency_ms(&d));
 	pw_main_loop_run(d.main_loop);
 
 	release_speakers(&d, "shutting down");
@@ -814,8 +1011,10 @@ int main(int argc, char *argv[])
 		destroy_dsink(&d, d.sinks);
 	pw_loop_destroy_source(d.loop, d.poll_timer);
 	pw_loop_destroy_source(d.loop, d.supervise_timer);
+	nowplaying_free(d.np);
+	backend_free(d.backend);
 	engine_free(d.engine);
-	ot_free_outputs(d.outputs, d.n_outputs);
+	mdns_free_speakers(d.speakers, d.n_speakers);
 	while (d.seen) {
 		struct seen_output *s = d.seen;
 
@@ -823,9 +1022,8 @@ int main(int argc, char *argv[])
 		free(s->id);
 		free(s);
 	}
-	ot_client_free(d.ot);
 	mdns_free(d.mdns);
-	nowplaying_free(d.np);
+	state_free(d.state);
 	pw_core_disconnect(d.core);
 	pw_context_release_loop(d.context, d.data_loop);
 	pw_context_destroy(d.context);

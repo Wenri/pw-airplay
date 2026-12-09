@@ -17,7 +17,8 @@ struct sink_events {
 };
 
 struct sink *sink_new(struct pw_core *core, struct pw_loop *data_loop, struct engine *engine,
-		      const char *key, const char *description, uint32_t latency_ms,
+		      const char *key, const char *description,
+		      uint32_t sample_rate, uint32_t bit_depth, uint32_t latency_ms,
 		      const struct sink_events *events, void *data);
 void sink_destroy(struct sink *sink);
 
@@ -25,7 +26,7 @@ const char *sink_key(struct sink *sink);
 const char *sink_description(struct sink *sink);
 void sink_set_description(struct sink *sink, const char *description);
 
-/* The OwnTone output ids this sink plays to */
+/* The speaker ids this sink plays to */
 void sink_set_outputs(struct sink *sink, char **ids, int n);
 char **sink_outputs(struct sink *sink, int *n);
 

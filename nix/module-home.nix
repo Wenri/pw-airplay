@@ -3,8 +3,14 @@ self:
 
 let
   cfg = config.services.pw-airplay;
-  pw-airplayd = self.packages.${pkgs.stdenv.hostPlatform.system}.pw-airplayd;
-  owntone-airplay = self.packages.${pkgs.stdenv.hostPlatform.system}.owntone-airplay;
+  defaultAirplayCli =
+    if pkgs ? airplay-cli && lib.versionAtLeast (pkgs.airplay-cli.version or "0") "0.5.20"
+    then pkgs.airplay-cli
+    else self.packages.${pkgs.stdenv.hostPlatform.system}.airplay-cli;
+  defaultPackage = pkgs.callPackage ./pw-airplayd.nix {
+    src = self;
+    airplay-cli = cfg.airplayCliPackage;
+  };
 
   boolStr = b: if b then "true" else "false";
 
@@ -19,9 +25,16 @@ let
     # not this file.
     idle_timeout = ${toString cfg.settings.idleTimeout}
     pause_timeout = ${toString cfg.settings.pauseTimeout}
+    sample_rate = ${toString cfg.settings.sampleRate}
+    bit_depth = ${toString cfg.settings.bitDepth}
     start_buffer_ms = ${toString cfg.settings.startBufferMs}
-    pipe_start_buffer_ms = ${toString cfg.settings.pipeStartBufferMs}
     latency_offset_ms = ${toString cfg.settings.latencyOffsetMs}
+    dacp_port = ${toString cfg.settings.dacpPort}
+    stereo_pair_split = ${boolStr cfg.settings.stereoPairSplit}
+  '' + lib.optionalString (cfg.settings.leftSpeakers != [ ]) ''
+    left_speakers = ${lib.concatStringsSep ", " cfg.settings.leftSpeakers}
+  '' + lib.optionalString (cfg.settings.rightSpeakers != [ ]) ''
+    right_speakers = ${lib.concatStringsSep ", " cfg.settings.rightSpeakers}
   '' + lib.optionalString (cfg.settings.senderName != null) ''
     sender_name = ${cfg.settings.senderName}
   '' + ''
@@ -36,10 +49,22 @@ let
 in {
   options.services.pw-airplay = {
     enable = lib.mkEnableOption ''
-      pw-airplay, AirPlay 2 output for PipeWire. Multi-room sync also
-      needs the NixOS module (airptpd + firewall ports) enabled once,
-      system-wide
+      pw-airplay, AirPlay 2 output for PipeWire powered by cliairplay.
+      Multi-room and stereo-pair sync also need the NixOS module
+      (airptpd + UDP 319/320 firewall ports) enabled system-wide
     '';
+
+    airplayCliPackage = lib.mkOption {
+      type = lib.types.package;
+      default = defaultAirplayCli;
+      description = "airplay-cli package providing cliairplay (>= 0.5.20).";
+    };
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = defaultPackage;
+      description = "pw-airplayd package.";
+    };
 
     disablePipewireRaop = lib.mkOption {
       type = lib.types.bool;
@@ -57,32 +82,38 @@ in {
         default = 30;
         description = ''
           Seconds of silence after which the speakers are released, so
-          other devices can use them. Audio resuming within this delay
-          starts without reconnecting.
+          other devices can use them.
         '';
       };
 
       pauseTimeout = lib.mkOption {
         type = lib.types.ints.unsigned;
         default = 300;
-        description = ''
-          Same as idleTimeout, while the application reports it is paused.
-        '';
+        description = "Same as idleTimeout, while the application reports it is paused.";
+      };
+
+      sampleRate = lib.mkOption {
+        type = lib.types.enum [ 44100 48000 ];
+        default = 48000;
+        description = "Stream PCM / ALAC sample rate in Hz (48000 or 44100).";
+      };
+
+      bitDepth = lib.mkOption {
+        type = lib.types.enum [ 16 24 ];
+        default = 24;
+        description = "Stream ALAC bit depth (24-bit via S32_LE or 16-bit via S16_LE).";
       };
 
       startBufferMs = lib.mkOption {
         type = lib.types.ints.unsigned;
-        default = 2250;
-        description = ''
-          How far ahead audio is scheduled on the speakers, in
-          milliseconds. 2250 is what Apple senders use.
-        '';
+        default = 2000;
+        description = "How far ahead audio is scheduled on the speakers via START_UNIX_MS (600..3000 ms).";
       };
 
       pipeStartBufferMs = lib.mkOption {
         type = lib.types.ints.unsigned;
-        default = 100;
-        description = "Audio held in the engine's input buffer, absorbs scheduling jitter.";
+        default = 0;
+        description = "Deprecated no-op option retained for config compatibility.";
       };
 
       latencyOffsetMs = lib.mkOption {
@@ -92,6 +123,30 @@ in {
           Added to the latency reported to applications. Positive if sound
           comes after the picture, negative if it comes before.
         '';
+      };
+
+      dacpPort = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 3689;
+        description = "Local TCP port for DACP speaker volume callbacks (0 disables).";
+      };
+
+      stereoPairSplit = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Split HomePod stereo pairs (tsid) into discrete (L, L) and (R, R) streams.";
+      };
+
+      leftSpeakers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Explicit speaker names or IDs routed Left (L, L).";
+      };
+
+      rightSpeakers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Explicit speaker names or IDs routed Right (R, R).";
       };
 
       senderName = lib.mkOption {
@@ -107,9 +162,8 @@ in {
         type = lib.types.bool;
         default = true;
         description = ''
-          Send what is playing to the speakers, and take
-          play/pause/next/previous from them. Needs a media player with
-          MPRIS support.
+          Send what is playing to the speakers over MediaRemote, and take
+          play/pause/next/previous from them via MPRIS.
         '';
       };
 
@@ -133,7 +187,7 @@ in {
       engineLogLevel = lib.mkOption {
         type = lib.types.nullOr (lib.types.enum [ "log" "info" "debug" ]);
         default = null;
-        description = "Log level of the AirPlay engine.";
+        description = "Log level passed to cliairplay.";
       };
     };
 
@@ -150,7 +204,7 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = [ pw-airplayd owntone-airplay ];
+    home.packages = [ cfg.package cfg.airplayCliPackage ];
 
     xdg.configFile."pw-airplay/pw-airplay.conf".text = settingsText;
 
@@ -163,33 +217,16 @@ in {
         '';
       };
 
-    systemd.user.services.pw-airplay-engine = {
-      Unit = {
-        Description = "AirPlay 2 engine for pw-airplay (OwnTone)";
-        After = [ "network-online.target" "avahi-daemon.service" ];
-        PartOf = [ "pw-airplay.service" ];
-      };
-      Service = {
-        Type = "simple";
-        ExecStartPre = "${pw-airplayd}/bin/pw-airplayd --write-engine-conf %h/.local/share/pw-airplay/owntone.conf";
-        ExecStart = "${owntone-airplay}/sbin/owntone -f -c %h/.local/share/pw-airplay/owntone.conf";
-        Restart = "on-failure";
-        RestartSec = 2;
-      };
-      Install.WantedBy = [ "default.target" ];
-    };
-
     systemd.user.services.pw-airplay = {
       Unit = {
         Description = "AirPlay 2 output for PipeWire";
-        Requires = [ "pw-airplay-engine.service" ];
-        After = [ "pipewire.service" "pipewire-pulse.service" "wireplumber.service" "pw-airplay-engine.service" ];
+        After = [ "network-online.target" "avahi-daemon.service" "pipewire.service" "pipewire-pulse.service" "wireplumber.service" ];
         Wants = [ "pipewire.service" ];
       };
       Service = {
         Type = "simple";
         Environment = "PIPEWIRE_DEBUG=2,default:3";
-        ExecStart = "${pw-airplayd}/bin/pw-airplayd";
+        ExecStart = "${cfg.package}/bin/pw-airplayd";
         Restart = "on-failure";
         RestartSec = 2;
       };

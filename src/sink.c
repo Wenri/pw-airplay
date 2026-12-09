@@ -2,10 +2,10 @@
 /* pw-airplay - a PipeWire Audio/Sink for one AirPlay target (device or group)
  *
  * The sink drives its own graph from a CLOCK_MONOTONIC timer, the same clock
- * the pacer in engine.c and OwnTone's player use, so there is no drift to
- * correct. Volume is not applied to the samples but sent to the speakers, like
- * macOS does. The end to end AirPlay latency is reported to PipeWire as
- * process latency, which is what lets players delay video to match.
+ * the pacer in engine.c runs on, so there is no drift to correct. Volume is
+ * not applied to the samples but sent to the speakers, like macOS does. The
+ * end to end AirPlay latency is reported to PipeWire as process latency, which
+ * lets video players delay picture to match.
  */
 #include <math.h>
 #include <stdatomic.h>
@@ -23,8 +23,11 @@
 #include "util.h"
 #include "sink.h"
 
-/* Anything above this counts as audio, below is silence or dither */
-#define SILENCE_THRESHOLD 8
+/* Anything above this counts as audio, below is silence or TPDF dither.
+ * S32_LE carries 24-bit audio in the upper 24 bits (cliairplay's truncate_32to24
+ * convention), so 16-bit LSB 1 equals 1 << 16 and 24-bit LSB 8 equals 8 << 8. */
+#define SILENCE_THRESHOLD_S16 8
+#define SILENCE_THRESHOLD_S32 (8 << 8)
 
 struct sink {
 	struct pw_core *core;
@@ -37,6 +40,8 @@ struct sink {
 	char *description;
 	char **ids;
 	int n_ids;
+	uint32_t sample_rate;
+	uint32_t bit_depth;
 
 	struct pw_stream *stream;
 	struct spa_hook stream_listener;
@@ -53,7 +58,6 @@ struct sink {
 	float volume;	/* linear, as PipeWire reports it */
 	bool mute;
 	int sent_pct;
-	/* Speaker volume to apply once the stream accepts controls, or -1 */
 	int pending_pct;
 };
 
@@ -65,8 +69,6 @@ static uint64_t now_ns(void)
 	return SPA_TIMESPEC_TO_NSEC(&ts);
 }
 
-/* PipeWire volumes are linear, UIs show the cube root. So does AirPlay's
- * -30..0 dB range, which OwnTone maps from 0-100. */
 static int volume_to_pct(float volume, bool mute)
 {
 	if (mute)
@@ -89,15 +91,14 @@ static void set_timeout(struct sink *sink, uint64_t time)
 	pw_loop_update_timer(sink->data_loop, sink->timer, &value, &interval, true);
 }
 
-/* Data thread: we are the driver, start a graph cycle */
 static void on_timeout(void *data, uint64_t expirations)
 {
 	struct sink *sink = data;
 	struct spa_io_position *pos = sink->position;
 	uint64_t duration = 1024, current;
-	uint32_t rate = 48000;
+	uint32_t rate = sink->sample_rate;
 
-	if (SPA_LIKELY(pos)) {
+	if (SPA_LIKELY(pos && pos->clock.target_rate.denom > 0)) {
 		duration = pos->clock.target_duration;
 		rate = pos->clock.target_rate.denom;
 	}
@@ -138,15 +139,22 @@ static int do_driver_stop(struct spa_loop *loop, bool async, uint32_t seq,
 	return 0;
 }
 
-static bool has_audio(const int16_t *samples, uint32_t n)
+static bool has_audio_s16(const int16_t *samples, uint32_t n)
 {
 	for (uint32_t i = 0; i < n; i++)
-		if (samples[i] > SILENCE_THRESHOLD || samples[i] < -SILENCE_THRESHOLD)
+		if (samples[i] > SILENCE_THRESHOLD_S16 || samples[i] < -SILENCE_THRESHOLD_S16)
 			return true;
 	return false;
 }
 
-/* Data thread */
+static bool has_audio_s32(const int32_t *samples, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		if (samples[i] > SILENCE_THRESHOLD_S32 || samples[i] < -SILENCE_THRESHOLD_S32)
+			return true;
+	return false;
+}
+
 static void on_process(void *data)
 {
 	struct sink *sink = data;
@@ -154,6 +162,7 @@ static void on_process(void *data)
 	struct spa_data *d;
 	uint32_t offs, size;
 	const uint8_t *ptr;
+	bool active;
 
 	if ((b = pw_stream_dequeue_buffer(sink->stream)) == NULL)
 		return;
@@ -164,7 +173,11 @@ static void on_process(void *data)
 		size = SPA_MIN(d->chunk->size, d->maxsize - offs);
 		ptr = SPA_PTROFF(d->data, offs, const uint8_t);
 
-		if (has_audio((const int16_t *)ptr, size / sizeof(int16_t)))
+		if (sink->bit_depth > 16)
+			active = has_audio_s32((const int32_t *)ptr, size / sizeof(int32_t));
+		else
+			active = has_audio_s16((const int16_t *)ptr, size / sizeof(int16_t));
+		if (active)
 			atomic_store(&sink->last_audio_ns, now_ns());
 
 		engine_push(sink->engine, sink, ptr, size);
@@ -191,7 +204,6 @@ static void update_latency_params(struct sink *sink)
 	if (!sink->stream)
 		return;
 
-	/* Same approach as PipeWire's own network sinks (module-rtp/stream.c) */
 	spa_process_latency_info_add(&sink->process_latency, &latency);
 	params[0] = spa_latency_build(&b, SPA_PARAM_Latency, &latency);
 	params[1] = spa_process_latency_build(&b, SPA_PARAM_ProcessLatency, &sink->process_latency);
@@ -233,8 +245,6 @@ static void on_state_changed(void *data, enum pw_stream_state old,
 	}
 }
 
-/* Intercepts volume changes so they go to the speakers instead of being
- * applied to the samples, like module-raop-sink */
 static void on_props_changed(struct sink *sink, uint32_t id, const struct spa_pod *param)
 {
 	char buf[1024];
@@ -313,7 +323,6 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
 			on_props_changed(sink, id, param);
 		break;
 	case SPA_PARAM_ProcessLatency:
-		/* Keep ours, a session manager may try to reset it */
 		update_latency_params(sink);
 		break;
 	default:
@@ -341,13 +350,14 @@ static char *make_node_name(const char *key)
 }
 
 struct sink *sink_new(struct pw_core *core, struct pw_loop *data_loop, struct engine *engine,
-		      const char *key, const char *description, uint32_t latency_ms,
+		      const char *key, const char *description,
+		      uint32_t sample_rate, uint32_t bit_depth, uint32_t latency_ms,
 		      const struct sink_events *events, void *data)
 {
 	struct sink *sink = xcalloc(1, sizeof(*sink));
 	struct spa_audio_info_raw info = {
-		.format = SPA_AUDIO_FORMAT_S16_LE,
-		.rate = ENGINE_RATE,
+		.format = bit_depth > 16 ? SPA_AUDIO_FORMAT_S32_LE : SPA_AUDIO_FORMAT_S16_LE,
+		.rate = sample_rate,
 		.channels = ENGINE_CHANNELS,
 		.position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR },
 	};
@@ -355,6 +365,7 @@ struct sink *sink_new(struct pw_core *core, struct pw_loop *data_loop, struct en
 	uint8_t buffer[1024];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 	struct pw_properties *props;
+	char node_latency[32];
 	char *node_name;
 	int res;
 
@@ -365,12 +376,15 @@ struct sink *sink_new(struct pw_core *core, struct pw_loop *data_loop, struct en
 	sink->events_data = data;
 	sink->key = xstrdup(key);
 	sink->description = xstrdup(description);
+	sink->sample_rate = sample_rate;
+	sink->bit_depth = bit_depth;
 	sink->volume = 1.0f;
 	sink->sent_pct = -1;
 	sink->pending_pct = -1;
 	sink->process_latency.ns = (uint64_t)latency_ms * SPA_NSEC_PER_MSEC;
 	sink->timer = pw_loop_add_timer(data_loop, on_timeout, sink);
 
+	snprintf(node_latency, sizeof(node_latency), "1024/%u", sample_rate);
 	node_name = make_node_name(key);
 	props = pw_properties_new(
 		PW_KEY_MEDIA_CLASS, "Audio/Sink",
@@ -382,14 +396,10 @@ struct sink *sink_new(struct pw_core *core, struct pw_loop *data_loop, struct en
 		PW_KEY_MEDIA_NAME, description,
 		PW_KEY_DEVICE_ICON_NAME, "audio-speakers",
 		PW_KEY_NODE_NETWORK, "true",
-		PW_KEY_NODE_LATENCY, "1024/48000",
+		PW_KEY_NODE_LATENCY, node_latency,
 		PW_KEY_PRIORITY_DRIVER, "500",
-		/* Never grab the default output on our own, like other network sinks */
 		PW_KEY_PRIORITY_SESSION, "100",
 		"device.api", "airplay",
-		/* The volume is the speaker's own, which we mirror. WirePlumber
-		 * would otherwise restore the last one it saw for this name over
-		 * it, and push that to the speaker. */
 		"state.restore-props", "false",
 		"state.restore-target", "false",
 		"pw-airplay.target", key,
@@ -498,7 +508,6 @@ void sink_set_device_volume(struct sink *sink, int pct)
 		return;
 	}
 
-	/* Mark as already sent, so on_props_changed doesn't echo it back */
 	sink->sent_pct = pct;
 	for (int i = 0; i < ENGINE_CHANNELS; i++)
 		vols[i] = pct_to_volume(pct);

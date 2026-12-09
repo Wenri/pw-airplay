@@ -1,10 +1,11 @@
 [Unit]
-Description=PTP clock for AirPlay 2 senders (airptpd)
+Description=Shared PTPv2 clock for AirPlay 2 senders (cliairplay --ptp-daemon)
 Wants=network-online.target
 After=network.target network-online.target
 
 [Service]
-ExecStart=/usr/local/sbin/airptpd -f
+ExecStartPre=+/bin/rm -f /dev/shm/cliairplay-ptp
+ExecStart=/usr/local/bin/cliairplay --ptp-daemon
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
