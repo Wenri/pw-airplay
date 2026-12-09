@@ -3,11 +3,12 @@ self:
 
 let
   cfg = config.services.pw-airplay;
+  hostPkgs = pkgs.x86_64 or pkgs;
   defaultAirplayCli =
     if pkgs ? airplay-cli && lib.versionAtLeast (pkgs.airplay-cli.version or "0") "0.5.20"
     then pkgs.airplay-cli
     else self.packages.${pkgs.stdenv.hostPlatform.system}.airplay-cli;
-  defaultPackage = pkgs.callPackage ./pw-airplayd.nix {
+  defaultPackage = hostPkgs.callPackage ./pw-airplayd.nix {
     src = self;
     airplay-cli = cfg.airplayCliPackage;
   };
