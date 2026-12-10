@@ -107,10 +107,12 @@ static uint64_t now_ns(void)
 
 static uint32_t total_latency_ms(const struct daemon *d)
 {
-	/* start_buffer_ms is the receiver RTP->PTP playback lead anchored to
-	 * engine start; engine_target_level_ms() is our ring + pacer quantum. */
-	int ms = d->cfg.start_buffer_ms + (int)engine_target_level_ms(d->engine) +
-		 d->cfg.latency_offset_ms;
+	/* Matches OwnTone's live-pipe latency accounting: cliairplay renders
+	 * start_buffer_ms after commit, engine_commit_live_trim() retains
+	 * pipe_start_buffer_ms in its staging buffer at commit, and the RT
+	 * ring holds engine_target_level_ms(). */
+	int ms = d->cfg.start_buffer_ms + d->cfg.pipe_start_buffer_ms +
+		 (int)engine_target_level_ms(d->engine) + d->cfg.latency_offset_ms;
 	return ms > 0 ? (uint32_t)ms : 0;
 }
 
@@ -990,7 +992,9 @@ int main(int argc, char *argv[])
 	}
 	pw_core_add_listener(d.core, &d.core_listener, &core_events, &d);
 
-	d.engine = engine_new(d.data_loop, (uint32_t)d.cfg.sample_rate, (uint32_t)d.cfg.bit_depth);
+	d.engine = engine_new(d.data_loop, (uint32_t)d.cfg.sample_rate,
+			      (uint32_t)d.cfg.bit_depth,
+			      (uint32_t)d.cfg.pipe_start_buffer_ms);
 	d.backend = backend_new(d.loop, &d.cfg, d.engine, d.state->dacp_id, &backend_events, &d);
 	d.mdns = mdns_new();
 	if (d.cfg.now_playing)

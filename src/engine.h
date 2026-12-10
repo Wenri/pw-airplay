@@ -29,16 +29,26 @@ struct engine_stats {
 	bool broken;
 };
 
-struct engine *engine_new(struct pw_loop *data_loop, uint32_t sample_rate, uint32_t bit_depth);
+struct engine *engine_new(struct pw_loop *data_loop, uint32_t sample_rate,
+			  uint32_t bit_depth, uint32_t pipe_start_buffer_ms);
 void engine_free(struct engine *e);
 
-/* Main thread. Takes ownership of streams[i].fd and begins constant-rate pacing. */
+/* Main thread. Takes ownership of streams[i].fd and begins constant-rate pacing
+ * into the live-trim staging buffer (pipe gate initially closed). */
 int engine_start(struct engine *e, const struct engine_stream_spec *streams, int n_streams);
 void engine_stop(struct engine *e);
 bool engine_running(struct engine *e);
 
-/* Main thread. Suspends/resumes pipe writes while cliairplay holds a paused splice. */
-void engine_set_paused(struct engine *e, bool paused);
+/* Main thread. Closes the child pipe gate while keeping the CLOCK_MONOTONIC
+ * pacer running continuously into the staging buffer (OwnTone input_buffer
+ * model across speaker startup, pause, and flush). */
+void engine_close_gate(struct engine *e);
+
+/* Main thread. Atomically catches up the pacer on the RT data thread, trims
+ * the staging buffer down to pipe_start_buffer_ms (OwnTone input_live_trim),
+ * flushes that trimmed window into all stream pipes, opens the pipe gate, and
+ * returns the CLOCK_REALTIME unix ms sampled at the exact commit instant. */
+int64_t engine_commit_live_trim(struct engine *e);
 
 /* Main thread. Only audio pushed by the owner reaches the speakers. */
 void engine_set_owner(struct engine *e, void *owner);

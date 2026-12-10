@@ -33,7 +33,15 @@
 
 /* Wait up to 900 ms after all children connect for PTP Delay_Req lock */
 #define CLOCK_SETTLE_MAX_NS (900 * SPA_NSEC_PER_MSEC)
-#define WARM_RESUME_LEAD_MS 650
+#define FLUSH_TIMEOUT_NS (3 * SPA_NSEC_PER_SEC)
+
+enum backend_phase {
+	PHASE_IDLE = 0,
+	PHASE_CONNECTING,
+	PHASE_STREAMING,
+	PHASE_PAUSED,
+	PHASE_FLUSHING,
+};
 
 struct child {
 	struct backend *backend;
@@ -52,7 +60,7 @@ struct child {
 
 	bool connected;
 	bool clock_ready;
-	bool start_sent;
+	bool flushed;
 	bool started;
 	bool failed;
 	bool exited;
@@ -78,12 +86,13 @@ struct backend {
 	struct child children[ENGINE_MAX_STREAMS];
 	int n_children;
 	uint64_t session_seq;
-	int64_t session_start_unix_ms;
+	enum backend_phase phase;
+	bool want_paused;
 	uint64_t all_connected_ns;
-	bool start_issued;
+	uint64_t flush_started_ns;
+	int64_t last_start_ms;
 	bool realigned;
 	bool confirmed;
-	bool paused;
 	bool failed;
 
 	/* Last metadata staged so it can be sent with START or on track change */
@@ -101,14 +110,6 @@ static uint64_t mono_ns(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return SPA_TIMESPEC_TO_NSEC(&ts);
-}
-
-static int64_t wall_unix_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_REALTIME, &ts);
-	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static uint32_t random_u32(void)
@@ -159,34 +160,66 @@ static void sanitize_line_val(char *dst, size_t cap, const char *src)
 	dst[j] = '\0';
 }
 
-static void issue_group_start(struct backend *b, int64_t start_ms, bool flush_first)
+static void commit_group_start(struct backend *b, bool send_staged_meta)
 {
-	char cmd[512];
+	int64_t commit_ms = engine_commit_live_trim(b->engine);
+	int64_t start_ms = commit_ms + b->cfg->start_buffer_ms;
+	char cmd[256];
 
-	if (flush_first)
-		snprintf(cmd, sizeof(cmd),
-			 "ACTION=FLUSH\nSTART_UNIX_MS=%" PRId64 "\nACTION=START\n",
-			 start_ms);
-	else
-		snprintf(cmd, sizeof(cmd),
-			 "START_UNIX_MS=%" PRId64 "\nACTION=START\n",
-			 start_ms);
+	b->last_start_ms = start_ms;
+	snprintf(cmd, sizeof(cmd),
+		 "START_UNIX_MS=%" PRId64 "\nACTION=START\n",
+		 start_ms);
 
 	for (int i = 0; i < b->n_children; i++) {
 		b->children[i].started = false;
-		b->children[i].start_sent = true;
-		if (!flush_first && b->staged_meta)
+		if (send_staged_meta && b->staged_meta)
 			cmd_write_all(&b->children[i], b->staged_meta);
 		cmd_write_all(&b->children[i], cmd);
 	}
-	b->start_issued = true;
+	b->phase = PHASE_STREAMING;
+}
+
+static void begin_group_flush(struct backend *b)
+{
+	engine_close_gate(b->engine);
+	for (int i = 0; i < b->n_children; i++) {
+		b->children[i].flushed = false;
+		b->children[i].started = false;
+	}
+	broadcast_cmd(b, "ACTION=FLUSH\n");
+	b->phase = PHASE_FLUSHING;
+	b->flush_started_ns = mono_ns();
+}
+
+static void check_flush_completion(struct backend *b)
+{
+	if (b->n_children == 0 || b->phase != PHASE_FLUSHING || b->failed)
+		return;
+
+	for (int i = 0; i < b->n_children; i++) {
+		if (b->children[i].failed || b->children[i].exited) {
+			b->failed = true;
+			return;
+		}
+		if (!b->children[i].flushed)
+			return;
+	}
+
+	if (b->want_paused) {
+		b->want_paused = false;
+		broadcast_cmd(b, "ACTION=PAUSE\n");
+		b->phase = PHASE_PAUSED;
+		return;
+	}
+	commit_group_start(b, false);
 }
 
 static void check_start_readiness(struct backend *b, uint64_t now)
 {
 	bool all_conn = true, all_clock = true;
 
-	if (b->n_children == 0 || b->start_issued || b->failed)
+	if (b->n_children == 0 || b->phase != PHASE_CONNECTING || b->failed)
 		return;
 
 	for (int i = 0; i < b->n_children; i++) {
@@ -203,18 +236,15 @@ static void check_start_readiness(struct backend *b, uint64_t now)
 	if (b->all_connected_ns == 0)
 		b->all_connected_ns = now;
 
-	if (all_clock || elapsed_ns(now, b->all_connected_ns) >= CLOCK_SETTLE_MAX_NS) {
-		int64_t target_ms = SPA_MAX(b->session_start_unix_ms + b->cfg->start_buffer_ms,
-					    wall_unix_ms() + WARM_RESUME_LEAD_MS);
-		issue_group_start(b, target_ms, false);
-	}
+	if (all_clock || elapsed_ns(now, b->all_connected_ns) >= CLOCK_SETTLE_MAX_NS)
+		commit_group_start(b, true);
 }
 
 static void check_group_alignment(struct backend *b)
 {
 	int64_t min_at = INT64_MAX, max_at = INT64_MIN;
 
-	if (b->n_children == 0 || !b->start_issued || b->failed)
+	if (b->n_children == 0 || b->phase != PHASE_STREAMING || b->failed)
 		return;
 
 	for (int i = 0; i < b->n_children; i++) {
@@ -226,12 +256,14 @@ static void check_group_alignment(struct backend *b)
 			max_at = b->children[i].at_unix_ms;
 	}
 
-	if (b->n_children > 1 && !b->realigned && max_at - min_at > 2) {
-		int64_t target = SPA_MAX(max_at, wall_unix_ms() + WARM_RESUME_LEAD_MS);
-		pw_log_info("re-aligning group start across %d speakers (skew %" PRId64 " ms)",
-			    b->n_children, max_at - min_at);
+	if (!b->realigned &&
+	    ((b->n_children > 1 && max_at - min_at > 2) ||
+	     (max_at > 0 && llabs(max_at - b->last_start_ms) > 25))) {
+		pw_log_info("re-aligning AirPlay start across %d speaker%s (skew %" PRId64 " ms, drift %" PRId64 " ms)",
+			    b->n_children, b->n_children > 1 ? "s" : "",
+			    max_at - min_at, max_at - b->last_start_ms);
 		b->realigned = true;
-		issue_group_start(b, target, true);
+		begin_group_flush(b);
 		return;
 	}
 
@@ -253,11 +285,18 @@ static void handle_child_line(struct child *c, const char *line)
 		check_start_readiness(b, mono_ns());
 		return;
 	}
+	if (strncmp(line, "[STATUS] flushed", 16) == 0) {
+		c->flushed = true;
+		check_flush_completion(b);
+		return;
+	}
 	if (strncmp(line, "[STATUS] started ", 17) == 0) {
 		long long req = 0, at = 0;
 		const char *p_req = strstr(line, "requested_unix_ms=");
 		const char *p_at = strstr(line, "at_unix_ms=");
 
+		if (b->phase != PHASE_STREAMING)
+			return;
 		if (p_req)
 			req = strtoll(p_req + 18, NULL, 10);
 		if (p_at)
@@ -751,11 +790,13 @@ int backend_start(struct backend *b, const struct backend_target *targets, int n
 
 	backend_stop(b);
 	b->session_seq++;
+	b->phase = PHASE_CONNECTING;
+	b->want_paused = false;
 	b->all_connected_ns = 0;
-	b->start_issued = false;
+	b->flush_started_ns = 0;
+	b->last_start_ms = 0;
 	b->realigned = false;
 	b->confirmed = false;
-	b->paused = false;
 	b->failed = false;
 
 	for (int i = 0; i < n_targets; i++) {
@@ -781,7 +822,7 @@ int backend_start(struct backend *b, const struct backend_target *targets, int n
 		backend_stop(b);
 		return res;
 	}
-	b->session_start_unix_ms = wall_unix_ms();
+	check_start_readiness(b, mono_ns());
 	return 0;
 }
 
@@ -791,13 +832,14 @@ void backend_stop(struct backend *b)
 	for (int i = 0; i < b->n_children; i++)
 		teardown_child(b, &b->children[i]);
 	b->n_children = 0;
-	b->start_issued = false;
+	b->phase = PHASE_IDLE;
+	b->want_paused = false;
 	b->realigned = false;
 	b->confirmed = false;
-	b->paused = false;
 	b->failed = false;
 	b->all_connected_ns = 0;
-	b->session_start_unix_ms = 0;
+	b->flush_started_ns = 0;
+	b->last_start_ms = 0;
 	free(b->staged_meta);
 	b->staged_meta = NULL;
 }
@@ -825,6 +867,11 @@ void backend_tick(struct backend *b, uint64_t now_ns)
 			c->exited = true;
 			b->failed = true;
 		}
+	}
+	if (!b->failed && b->phase == PHASE_FLUSHING &&
+	    elapsed_ns(now_ns, b->flush_started_ns) > FLUSH_TIMEOUT_NS) {
+		pw_log_warn("cliairplay flush timed out");
+		b->failed = true;
 	}
 	check_start_readiness(b, now_ns);
 }
@@ -861,32 +908,40 @@ int backend_set_volume(struct backend *b, const char *speaker_id, int pct)
 
 int backend_pause(struct backend *b)
 {
-	if (b->n_children == 0 || !b->start_issued)
+	if (b->n_children == 0 || b->phase == PHASE_IDLE || b->phase == PHASE_CONNECTING)
 		return -EAGAIN;
-	if (b->paused)
+	if (b->phase == PHASE_PAUSED)
 		return 0;
-	engine_set_paused(b->engine, true);
+	if (b->phase == PHASE_FLUSHING) {
+		b->want_paused = true;
+		return 0;
+	}
+	engine_close_gate(b->engine);
 	broadcast_cmd(b, "ACTION=PAUSE\n");
-	b->paused = true;
+	b->phase = PHASE_PAUSED;
 	return 0;
 }
 
 int backend_resume(struct backend *b)
 {
-	int64_t start_ms;
-
-	if (b->n_children == 0 || !b->paused)
+	if (b->n_children == 0)
 		return 0;
-	engine_set_paused(b->engine, false);
-	start_ms = wall_unix_ms() + b->cfg->start_buffer_ms;
-	issue_group_start(b, start_ms, true);
-	b->paused = false;
+	if (b->phase == PHASE_FLUSHING) {
+		b->want_paused = false;
+		return 0;
+	}
+	if (b->phase != PHASE_PAUSED)
+		return 0;
+	b->want_paused = false;
+	begin_group_flush(b);
 	return 0;
 }
 
 void backend_send_metadata(struct backend *b, const struct backend_metadata *md)
 {
 	char title[512], artist[512], album[512], art[1024], cmd[3072];
+	bool started = (b->phase == PHASE_STREAMING || b->phase == PHASE_PAUSED ||
+			b->phase == PHASE_FLUSHING);
 
 	if (!md)
 		return;
@@ -895,7 +950,7 @@ void backend_send_metadata(struct backend *b, const struct backend_metadata *md)
 			 "DURATION=%d\nPROGRESS=%d\nACTION=SENDMETA\n",
 			 md->duration_s > 0 ? md->duration_s : 0,
 			 md->progress_s > 0 ? md->progress_s : 0);
-		if (b->start_issued)
+		if (started)
 			broadcast_cmd(b, cmd);
 		return;
 	}
@@ -914,7 +969,7 @@ void backend_send_metadata(struct backend *b, const struct backend_metadata *md)
 
 	free(b->staged_meta);
 	b->staged_meta = xstrdup(cmd);
-	if (b->start_issued)
+	if (started)
 		broadcast_cmd(b, cmd);
 }
 

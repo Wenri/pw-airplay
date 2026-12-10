@@ -8,6 +8,7 @@ stdout [STATUS] / [EVENT] protocol, and --cmdpipe control loop without
 opening any AirPlay network connections.
 """
 
+import fcntl
 import os
 import signal
 import struct
@@ -75,6 +76,9 @@ class MockSession:
             "volumes": [],
             "metadata": [],
             "audio_bytes": 0,
+            "audio_bytes_at_connect": 0,
+            "audio_bytes_at_start": None,
+            "start_wall_unix_ms": None,
             "audio_nonzero": 0,
             "left_abs_sum": 0,
             "right_abs_sum": 0,
@@ -145,8 +149,11 @@ class MockSession:
         elif k == "ACTION":
             if v == "START":
                 req = int(self.pending.get("START_UNIX_MS", "0"))
+                now_ms = int(time.time() * 1000)
                 with self.lock:
                     self.state["start_unix_ms"] = req
+                    self.state["start_wall_unix_ms"] = now_ms
+                    self.state["audio_bytes_at_start"] = self.state["audio_bytes"]
                     self.state["starts"].append(req)
                     self.state["status"] = "play"
                 self.save()
@@ -156,6 +163,7 @@ class MockSession:
                 with self.lock:
                     self.state["flushes"] += 1
                 self.save()
+                self.emit("[STATUS] flushed")
             elif v == "PAUSE":
                 with self.lock:
                     self.state["pauses"] += 1
@@ -211,6 +219,31 @@ class MockSession:
     def run(self):
         signal.signal(signal.SIGTERM, lambda *_: self.stop.set())
         signal.signal(signal.SIGINT, lambda *_: self.stop.set())
+
+        delay_path = os.path.join(self.mock_dir, "connect_delay_ms")
+        if os.path.exists(delay_path):
+            try:
+                with open(delay_path) as df:
+                    delay_ms = int(df.read().strip() or "0")
+                if delay_ms > 0:
+                    time.sleep(delay_ms / 1000.0)
+            except Exception:
+                pass
+
+        # Verify stdin remained empty before ap2cl_connect() finishes
+        fl = fcntl.fcntl(0, fcntl.F_GETFL)
+        fcntl.fcntl(0, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        early = b""
+        try:
+            early = os.read(0, 65536)
+        except BlockingIOError:
+            early = b""
+        fcntl.fcntl(0, fcntl.F_SETFL, fl)
+        if early:
+            with self.lock:
+                self.state["audio_bytes"] += len(early)
+                self.state["audio_bytes_at_connect"] = len(early)
+            self.save()
 
         self.emit("[STATUS] connected")
         self.emit("[STATUS] clock_ready mode=ptp_shared state=ready")

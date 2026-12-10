@@ -283,7 +283,8 @@ def run(env, args):
     ).stdout)
     lat = [p for p in (a_info.get("params") or {}).get("ProcessLatency", [])]
     ns = lat[0].get("ns") if lat else None
-    check("process latency reported (2042 ms)", ns == expected_ms * 1000000,
+    check(f"process latency reported ({expected_ms} ms)",
+          expected_ms == 2142 and ns == expected_ms * 1000000,
           f"{ns} ns, expected {expected_ms} ms")
 
     # 3. Pre-seeded speaker volume mirrored on sink (40% -> 0.40)
@@ -386,6 +387,34 @@ def run(env, args):
         7,
     )
     check("speakers released after idle_timeout", bool(released))
+
+    # 10b. Slow speaker connect (550 ms > old 171 ms 64 KiB pipe):
+    # verify zero stdin bytes during connect and exact 100 ms live-trim at START
+    with open(os.path.join(env.mock_dir, "connect_delay_ms"), "w") as df:
+        df.write("550\n")
+    prev_b_pids = {s["pid"] for s in mock_sessions(env, "Test B")}
+    play_to(env, "airplay2_sink.testb")
+    slow_b = wait_for(
+        lambda: next((s for s in mock_sessions(env, "Test B", active_only=True)
+                      if s["pid"] not in prev_b_pids and s["status"] == "play"), None),
+        6,
+    )
+    os.unlink(os.path.join(env.mock_dir, "connect_delay_ms"))
+    time.sleep(0.25)
+    slow_b = next((s for s in mock_sessions(env, "Test B", active_only=False)
+                   if slow_b and s["pid"] == slow_b["pid"]), slow_b)
+    # 100 ms live-trim (38400 B) + ~250 ms streaming (~96000 B) = ~134400 B;
+    # without live-trim it would include the 550 ms connect backlog (~307200 B).
+    lead_delta = (slow_b["start_unix_ms"] - slow_b["start_wall_unix_ms"]) if (slow_b and slow_b["start_wall_unix_ms"]) else -1
+    check("live-trim discards 550 ms connect backlog down to 100 ms pipe_start_buffer_ms and anchors START_UNIX_MS at +2000 ms",
+          bool(slow_b)
+          and slow_b["audio_bytes_at_connect"] == 0
+          and 80000 <= slow_b["audio_bytes"] <= 200000
+          and 1940 <= lead_delta <= 2060,
+          f"at_connect={slow_b['audio_bytes_at_connect']}B total_after_250ms={slow_b['audio_bytes']}B lead={lead_delta}ms"
+          if slow_b else "no session")
+    player(env, "stop")
+    wait_for(lambda: not mock_sessions(env, active_only=True), 7)
 
     # 11. Stereo pair (PodLeft + PodRight): shared START_UNIX_MS + discrete (L, L) / (R, R) split
     left_wav = env.path("left-only.wav")

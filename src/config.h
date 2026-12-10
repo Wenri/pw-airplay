@@ -26,6 +26,8 @@ struct config {
 	bool now_playing;
 	/* AirPlay receiver buffer lead (START_UNIX_MS lead, 600..3000 ms) */
 	int start_buffer_ms;
+	/* Audio retained by engine live-trim at commit/resume (20..1000 ms) */
+	int pipe_start_buffer_ms;
 	/* Added to the reported latency, to calibrate A/V sync by ear */
 	int latency_offset_ms;
 	/* Local TCP port for DACP speaker volume callbacks (0 disables) */

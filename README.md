@@ -16,9 +16,10 @@ desktop's sound settings.
   name (`gpn`), so an Apple TV bonded to a HomePod pair keeps its own device
   name instead of colliding with the pair's sink.
 - **Deterministic A/V sync**: end-to-end AirPlay latency (`start_buffer_ms +
-  42 ms`, `2042 ms` by default) is anchored to session start and reported to
-  PipeWire as `ProcessLatency` so browsers and media players delay video to
-  match.
+  pipe_start_buffer_ms + 42 ms`, `2142 ms` by default) is kept invariant across
+  speaker connection and pause/resume via live-trim staging (matching OwnTone's
+  `input_live_trim`) and reported to PipeWire as `ProcessLatency` so browsers
+  and media players delay video to match.
 - **Hardware volume in both directions**: the PipeWire slider controls the
   speaker's hardware attenuator (`VOLUME=pct`), while physical volume buttons
   on HomePods mirror back to PipeWire over a token-authenticated DACP listener.

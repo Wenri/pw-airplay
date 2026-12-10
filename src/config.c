@@ -104,6 +104,7 @@ static void set_defaults(struct config *cfg)
 	cfg->pause_timeout_s = 300;
 	cfg->now_playing = true;
 	cfg->start_buffer_ms = 2000;
+	cfg->pipe_start_buffer_ms = 100;
 	cfg->latency_offset_ms = 0;
 	cfg->dacp_port = 3689;
 	cfg->sample_rate = 48000;
@@ -205,7 +206,7 @@ int config_load(struct config *cfg, const char *path)
 		else if (strcmp(key, "start_buffer_ms") == 0)
 			cfg->start_buffer_ms = atoi(value);
 		else if (strcmp(key, "pipe_start_buffer_ms") == 0)
-			(void)value; /* kept for config compatibility */
+			cfg->pipe_start_buffer_ms = atoi(value);
 		else if (strcmp(key, "latency_offset_ms") == 0)
 			cfg->latency_offset_ms = atoi(value);
 		else if (strcmp(key, "dacp_port") == 0 || strcmp(key, "api_port") == 0)
@@ -259,6 +260,10 @@ int config_load(struct config *cfg, const char *path)
 		cfg->start_buffer_ms = 600;
 	if (cfg->start_buffer_ms > 3000)
 		cfg->start_buffer_ms = 3000;
+	if (cfg->pipe_start_buffer_ms < 20)
+		cfg->pipe_start_buffer_ms = 20;
+	if (cfg->pipe_start_buffer_ms > 1000)
+		cfg->pipe_start_buffer_ms = 1000;
 	if (cfg->idle_timeout_s < 1)
 		cfg->idle_timeout_s = 1;
 	if (cfg->pause_timeout_s < cfg->idle_timeout_s)

@@ -1,10 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* pw-airplay - paced multi-speaker PCM feed into cliairplay stdin pipes
  *
- * Feeds one or more cliairplay child processes at a strict CLOCK_MONOTONIC
- * rate from the realtime PipeWire data loop, optionally splitting stereo pairs
- * into discrete (L, L) and (R, R) streams with zero heap allocation on the RT
- * thread.
+ * Mirrors the patched OwnTone live-pipe design:
+ * 1. A continuous CLOCK_MONOTONIC pacer on the realtime PipeWire data loop
+ *    never pauses while a session is alive, draining the sink ringbuffer at
+ *    exact sample_rate frames/s and recording into a 2 MiB circular staging
+ *    buffer (matching OwnTone's continuous input_buffer).
+ * 2. While cliairplay children are still in ap2cl_connect() / PTP lock, paused,
+ *    or executing ACTION=FLUSH, the child pipe gate stays closed so zero bytes
+ *    can overflow stdin or race with FLUSH drains.
+ * 3. At the exact commit instant (cold start, resume, or group re-align),
+ *    engine_commit_live_trim() catches up the pacer, trims the staging buffer
+ *    to exact pipe_start_buffer_ms (OwnTone's input_live_trim()), writes that
+ *    lead identically across all stereo / (L,L) / (R,R) child pipes, opens the
+ *    gate, and returns the commit CLOCK_REALTIME timestamp so connection and
+ *    pause durations cancel out of end-to-end A/V latency.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -21,9 +31,10 @@
 #include "engine.h"
 
 #define RING_BYTES (1u << 19)				/* 512 KiB (~1.36 s at 48k/24) */
+#define STAGE_BYTES (1u << 21)				/* 2 MiB (~5.46 s at 48k/24) */
 #define PACER_INTERVAL_NS (5 * SPA_NSEC_PER_MSEC)
 #define WRITE_CHUNK 4096				/* <= PIPE_BUF: atomic frame writes */
-#define PIPE_SIZE (64 * 1024)
+#define PIPE_SIZE (1024 * 1024)				/* 1 MiB (~2.73 s at 48k/24) */
 
 struct engine {
 	struct pw_loop *loop;
@@ -33,6 +44,7 @@ struct engine {
 	uint32_t frame_bytes;
 	uint32_t target_level_frames;
 	uint32_t max_level_frames;
+	uint32_t pipe_start_buffer_bytes;
 
 	/* Owned by the data thread once started */
 	struct engine_stream_spec streams[ENGINE_MAX_STREAMS];
@@ -40,10 +52,13 @@ struct engine {
 	void *owner;
 	struct spa_ringbuffer ring;
 	uint8_t *buf;
+	uint8_t *stage_buf;
+	uint32_t stage_head;
+	uint32_t stage_fill;
+	bool gate_open;
 	uint64_t t0;
 	uint64_t frames_out;
 	bool primed;
-	bool paused;
 
 	_Atomic uint64_t st_frames_out;
 	_Atomic uint64_t st_silence;
@@ -74,10 +89,65 @@ static uint64_t now_ns(void)
 	return SPA_TIMESPEC_TO_NSEC(&ts);
 }
 
+static int64_t wall_unix_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 uint32_t engine_target_level_ms(const struct engine *e)
 {
 	uint32_t ring_ms = e ? (e->target_level_frames * 1000 / e->sample_rate) : 40;
 	return ring_ms + PACER_INTERVAL_NS / SPA_NSEC_PER_MSEC / 2;
+}
+
+static void stage_seed_silence(struct engine *e)
+{
+	e->stage_head = 0;
+	e->stage_fill = e->pipe_start_buffer_bytes;
+	memset(e->stage_buf, 0, e->pipe_start_buffer_bytes);
+}
+
+static void stage_append_bytes(struct engine *e, const uint8_t *src, uint32_t bytes)
+{
+	uint32_t wr, first;
+
+	if (bytes == 0)
+		return;
+	if (bytes >= STAGE_BYTES) {
+		uint32_t skip = bytes - STAGE_BYTES;
+
+		e->stage_head = 0;
+		e->stage_fill = STAGE_BYTES;
+		if (src)
+			memcpy(e->stage_buf, src + skip, STAGE_BYTES);
+		else
+			memset(e->stage_buf, 0, STAGE_BYTES);
+		return;
+	}
+
+	wr = (e->stage_head + e->stage_fill) & (STAGE_BYTES - 1);
+	first = SPA_MIN(bytes, STAGE_BYTES - wr);
+	if (src) {
+		memcpy(e->stage_buf + wr, src, first);
+		if (bytes > first)
+			memcpy(e->stage_buf, src + first, bytes - first);
+	} else {
+		memset(e->stage_buf + wr, 0, first);
+		if (bytes > first)
+			memset(e->stage_buf, 0, bytes - first);
+	}
+
+	if (e->stage_fill + bytes <= STAGE_BYTES) {
+		e->stage_fill += bytes;
+	} else {
+		uint32_t drop = (e->stage_fill + bytes) - STAGE_BYTES;
+
+		e->stage_head = (e->stage_head + drop) & (STAGE_BYTES - 1);
+		e->stage_fill = STAGE_BYTES;
+	}
 }
 
 static bool fd_write(struct engine *e, int fd, const uint8_t *data, uint32_t bytes)
@@ -168,7 +238,7 @@ static bool fanout_pcm(struct engine *e, const uint8_t *data, uint32_t frames)
 	return all_ok;
 }
 
-static bool write_silence(struct engine *e, uint32_t frames)
+static bool write_silence_pipes(struct engine *e, uint32_t frames)
 {
 	uint32_t bytes = frames * e->frame_bytes;
 	bool all_ok = true;
@@ -192,11 +262,21 @@ static bool write_silence(struct engine *e, uint32_t frames)
 			rem -= len;
 		}
 	}
-	atomic_fetch_add(&e->st_silence, frames);
 	return all_ok;
 }
 
-static bool write_ring(struct engine *e, uint32_t index, uint32_t frames)
+static bool pace_silence(struct engine *e, uint32_t frames)
+{
+	bool ok = true;
+
+	stage_append_bytes(e, NULL, frames * e->frame_bytes);
+	if (e->gate_open && !write_silence_pipes(e, frames))
+		ok = false;
+	atomic_fetch_add(&e->st_silence, frames);
+	return ok;
+}
+
+static bool pace_ring(struct engine *e, uint32_t index, uint32_t frames)
 {
 	uint32_t bytes = frames * e->frame_bytes;
 	uint32_t offs = index & (RING_BYTES - 1);
@@ -204,11 +284,35 @@ static bool write_ring(struct engine *e, uint32_t index, uint32_t frames)
 	uint32_t first_frames = first_bytes / e->frame_bytes;
 	bool ok = true;
 
-	if (first_frames > 0 && !fanout_pcm(e, e->buf + offs, first_frames))
-		ok = false;
-	if (frames > first_frames && !fanout_pcm(e, e->buf, frames - first_frames))
-		ok = false;
+	if (first_bytes > 0)
+		stage_append_bytes(e, e->buf + offs, first_bytes);
+	if (bytes > first_bytes)
+		stage_append_bytes(e, e->buf, bytes - first_bytes);
+
+	if (e->gate_open) {
+		if (first_frames > 0 && !fanout_pcm(e, e->buf + offs, first_frames))
+			ok = false;
+		if (frames > first_frames && !fanout_pcm(e, e->buf, frames - first_frames))
+			ok = false;
+	}
 	spa_ringbuffer_read_update(&e->ring, index + bytes);
+	return ok;
+}
+
+static bool flush_stage_to_pipes(struct engine *e)
+{
+	uint32_t bytes = e->stage_fill;
+	uint32_t head = e->stage_head;
+	uint32_t first_bytes = SPA_MIN(bytes, STAGE_BYTES - head);
+	uint32_t first_frames = first_bytes / e->frame_bytes;
+	uint32_t total_frames = bytes / e->frame_bytes;
+	bool ok = true;
+
+	if (first_frames > 0 && !fanout_pcm(e, e->stage_buf + head, first_frames))
+		ok = false;
+	if (total_frames > first_frames &&
+	    !fanout_pcm(e, e->stage_buf, total_frames - first_frames))
+		ok = false;
 	return ok;
 }
 
@@ -220,7 +324,7 @@ static void on_pacer(void *data, uint64_t expirations)
 	int32_t filled;
 	bool ok = true;
 
-	if (e->n_streams <= 0 || e->paused)
+	if (e->n_streams <= 0)
 		return;
 
 	now = now_ns();
@@ -250,30 +354,31 @@ static void on_pacer(void *data, uint64_t expirations)
 			atomic_fetch_add(&e->st_dropped, skip);
 		}
 		take = SPA_MIN(avail, need);
-		ok = write_ring(e, index, take);
-		if (ok && take < need) {
+		ok = pace_ring(e, index, take);
+		if (take < need) {
 			e->primed = false;
 			atomic_fetch_add(&e->st_underruns, 1);
-			ok = write_silence(e, need - take);
+			if (!pace_silence(e, need - take))
+				ok = false;
 		}
 		avail -= take;
 	} else {
-		ok = write_silence(e, need);
+		ok = pace_silence(e, need);
 	}
 
 	e->frames_out += need;
 	atomic_fetch_add(&e->st_frames_out, need);
 	atomic_store(&e->st_level, avail);
 
-	if (!ok) {
+	if (!ok && !atomic_exchange(&e->broken, true))
 		pw_log_warn("cliairplay stream pipe closed");
-		atomic_store(&e->broken, true);
-	}
 }
 
-struct engine *engine_new(struct pw_loop *data_loop, uint32_t sample_rate, uint32_t bit_depth)
+struct engine *engine_new(struct pw_loop *data_loop, uint32_t sample_rate,
+			  uint32_t bit_depth, uint32_t pipe_start_buffer_ms)
 {
 	struct engine *e = xcalloc(1, sizeof(*e));
+	uint32_t start_frames;
 
 	e->loop = data_loop;
 	e->sample_rate = sample_rate;
@@ -281,7 +386,15 @@ struct engine *engine_new(struct pw_loop *data_loop, uint32_t sample_rate, uint3
 	e->frame_bytes = (bit_depth > 16 ? 4u : 2u) * ENGINE_CHANNELS;
 	e->target_level_frames = sample_rate * 40 / 1000;
 	e->max_level_frames = sample_rate * 120 / 1000;
+	start_frames = sample_rate * SPA_CLAMP(pipe_start_buffer_ms, 20u, 1000u) / 1000;
+	if (start_frames < 1)
+		start_frames = 1;
+	if (start_frames * e->frame_bytes > STAGE_BYTES / 2)
+		start_frames = (STAGE_BYTES / 2) / e->frame_bytes;
+	e->pipe_start_buffer_bytes = start_frames * e->frame_bytes;
+
 	e->buf = xcalloc(1, RING_BYTES);
+	e->stage_buf = xcalloc(1, STAGE_BYTES);
 	spa_ringbuffer_init(&e->ring);
 	e->pacer = pw_loop_add_timer(e->loop, on_pacer, e);
 	return e;
@@ -293,6 +406,7 @@ void engine_free(struct engine *e)
 		return;
 	engine_stop(e);
 	pw_loop_destroy_source(e->loop, e->pacer);
+	free(e->stage_buf);
 	free(e->buf);
 	free(e);
 }
@@ -315,8 +429,9 @@ static int do_start(struct spa_loop *loop, bool async, uint32_t seq,
 	e->t0 = now_ns();
 	e->frames_out = 0;
 	e->primed = false;
-	e->paused = false;
+	e->gate_open = false;
 	spa_ringbuffer_init(&e->ring);
+	stage_seed_silence(e);
 	atomic_store(&e->broken, false);
 
 	value.tv_sec = 0;
@@ -360,7 +475,9 @@ static int do_stop(struct spa_loop *loop, bool async, uint32_t seq,
 	}
 	e->n_streams = 0;
 	e->owner = NULL;
-	e->paused = false;
+	e->gate_open = false;
+	e->stage_head = 0;
+	e->stage_fill = 0;
 	return 0;
 }
 
@@ -383,25 +500,60 @@ bool engine_running(struct engine *e)
 	return e->running;
 }
 
-static int do_set_paused(struct spa_loop *loop, bool async, uint32_t seq,
+static int do_close_gate(struct spa_loop *loop, bool async, uint32_t seq,
 			 const void *data, size_t size, void *user_data)
 {
 	struct engine *e = user_data;
-	bool paused = *(const bool *)data;
 
-	e->paused = paused;
-	e->t0 = now_ns();
-	e->frames_out = 0;
-	e->primed = false;
-	spa_ringbuffer_init(&e->ring);
+	e->gate_open = false;
 	return 0;
 }
 
-void engine_set_paused(struct engine *e, bool paused)
+void engine_close_gate(struct engine *e)
 {
 	if (!e->running)
 		return;
-	pw_loop_invoke(e->loop, do_set_paused, 0, &paused, sizeof(paused), true, e);
+	pw_loop_invoke(e->loop, do_close_gate, 0, NULL, 0, true, e);
+}
+
+static int do_commit_live_trim(struct spa_loop *loop, bool async, uint32_t seq,
+			       const void *data, size_t size, void *user_data)
+{
+	struct engine *e = user_data;
+	int64_t *out_ms = *(int64_t *const *)data;
+
+	/* Catch the pacer up to this exact microsecond before trimming so there
+	 * is zero 0..5 ms pacer-interval phase jitter at the commit boundary. */
+	e->gate_open = false;
+	on_pacer(e, 1);
+
+	/* OwnTone input_live_trim(): discard startup/pause backlog beyond
+	 * pipe_start_buffer_bytes so end-to-end latency stays constant. */
+	if (e->stage_fill > e->pipe_start_buffer_bytes) {
+		uint32_t trim = e->stage_fill - e->pipe_start_buffer_bytes;
+
+		e->stage_head = (e->stage_head + trim) & (STAGE_BYTES - 1);
+		e->stage_fill = e->pipe_start_buffer_bytes;
+	}
+
+	*out_ms = wall_unix_ms();
+
+	if (e->n_streams > 0) {
+		if (!flush_stage_to_pipes(e) && !atomic_exchange(&e->broken, true))
+			pw_log_warn("cliairplay stream pipe closed");
+		e->gate_open = true;
+	}
+	return 0;
+}
+
+int64_t engine_commit_live_trim(struct engine *e)
+{
+	int64_t commit_ms = 0, *outp = &commit_ms;
+
+	if (!e->running)
+		return wall_unix_ms();
+	pw_loop_invoke(e->loop, do_commit_live_trim, 0, &outp, sizeof(outp), true, e);
+	return commit_ms;
 }
 
 static int do_set_owner(struct spa_loop *loop, bool async, uint32_t seq,
@@ -434,7 +586,7 @@ void engine_push(struct engine *e, void *owner, const void *data, uint32_t bytes
 	uint32_t index;
 	int32_t filled;
 
-	if (owner != e->owner || e->n_streams <= 0 || e->paused)
+	if (owner != e->owner || e->n_streams <= 0)
 		return;
 
 	bytes -= bytes % e->frame_bytes;

@@ -29,6 +29,7 @@ let
     sample_rate = ${toString cfg.settings.sampleRate}
     bit_depth = ${toString cfg.settings.bitDepth}
     start_buffer_ms = ${toString cfg.settings.startBufferMs}
+    pipe_start_buffer_ms = ${toString cfg.settings.pipeStartBufferMs}
     latency_offset_ms = ${toString cfg.settings.latencyOffsetMs}
     dacp_port = ${toString cfg.settings.dacpPort}
     stereo_pair_split = ${boolStr cfg.settings.stereoPairSplit}
@@ -113,8 +114,8 @@ in {
 
       pipeStartBufferMs = lib.mkOption {
         type = lib.types.ints.unsigned;
-        default = 0;
-        description = "Deprecated no-op option retained for config compatibility.";
+        default = 100;
+        description = "Live-trim staging buffer retained across speaker connect and resume (20..1000 ms).";
       };
 
       latencyOffsetMs = lib.mkOption {
